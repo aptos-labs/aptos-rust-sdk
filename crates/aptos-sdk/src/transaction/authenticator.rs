@@ -540,6 +540,33 @@ fn zeroed_multi_key_signature(signature: &[u8]) -> Vec<u8> {
         .map_or_else(|_| vec![0u8; signature.len()], |sig| sig.to_bytes())
 }
 
+/// Builds a BCS-encoded zeroed `AnySignature::SlhDsa_Sha2_128s` (7,856 zero
+/// bytes) when `public_key` is a valid BCS-encoded
+/// `AnyPublicKey::SlhDsa_Sha2_128s`, so transaction simulation preserves the
+/// ~7.9 KB signature size for accurate gas estimation. Returns `None` for all
+/// other `SingleKey` variants (which collapse to `NoAccountAuthenticator`).
+fn zeroed_slh_dsa_single_key_signature(public_key: &[u8]) -> Option<Vec<u8>> {
+    use crate::crypto::{AnyPublicKey, AnyPublicKeyVariant, AnySignature, AnySignatureVariant};
+
+    const SLH_DSA_SHA2_128S_PK_LEN: usize = 32;
+    const SLH_DSA_SHA2_128S_SIG_LEN: usize = 7856;
+
+    let pk = AnyPublicKey::from_bcs_bytes(public_key).ok()?;
+    if pk.variant == AnyPublicKeyVariant::SlhDsaSha2_128s
+        && pk.bytes.len() == SLH_DSA_SHA2_128S_PK_LEN
+    {
+        Some(
+            AnySignature::new(
+                AnySignatureVariant::SlhDsaSha2_128s,
+                vec![0u8; SLH_DSA_SHA2_128S_SIG_LEN],
+            )
+            .to_bcs_bytes(),
+        )
+    } else {
+        None
+    }
+}
+
 impl TransactionAuthenticator {
     /// Creates an Ed25519 authenticator.
     pub fn ed25519(public_key: Vec<u8>, signature: Vec<u8>) -> Self {
@@ -694,8 +721,12 @@ impl AccountAuthenticator {
     /// calls so callers do not need to hand-replace authenticators.
     ///
     /// * [`SingleKey`](AccountAuthenticator::SingleKey)
-    ///   becomes [`AccountAuthenticator::NoAccountAuthenticator`], matching the common workaround for unified-key
-    ///   accounts.
+    ///   keeps its public key and replaces the signature with a BCS-encoded
+    ///   7,856-byte zeroed `AnySignature` for SLH-DSA-SHA2-128s accounts (so
+    ///   simulation accounts for the ~7.9 KB signature size when estimating
+    ///   gas), and otherwise becomes
+    ///   [`AccountAuthenticator::NoAccountAuthenticator`], matching the common
+    ///   workaround for unified-key accounts.
     /// * [`Ed25519`](AccountAuthenticator::Ed25519), [`MultiEd25519`](AccountAuthenticator::MultiEd25519),
     ///   and [`MultiKey`](AccountAuthenticator::MultiKey) keep their public key material but replace
     ///   only the signature bytes with zeros. For `MultiEd25519` / `MultiKey` the surrounding
@@ -720,7 +751,19 @@ impl AccountAuthenticator {
                 public_key,
                 signature: zeroed_multi_ed25519_signature(&signature),
             },
-            Self::SingleKey { .. } => Self::NoAccountAuthenticator,
+            Self::SingleKey {
+                public_key,
+                signature: _,
+            } => {
+                if let Some(signature) = zeroed_slh_dsa_single_key_signature(&public_key) {
+                    Self::SingleKey {
+                        public_key,
+                        signature,
+                    }
+                } else {
+                    Self::NoAccountAuthenticator
+                }
+            }
             Self::MultiKey {
                 public_key,
                 signature,
@@ -1647,5 +1690,40 @@ mod tests {
         let parsed = crate::crypto::MultiKeySignature::from_bytes(&out).unwrap();
         assert_eq!(parsed.num_signatures(), 2);
         assert_eq!(parsed.bitmap(), &[0b1100_0000, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn test_account_authenticator_for_simulate_endpoint_slh_dsa_keeps_zeroed_single_key() {
+        use crate::crypto::{AnyPublicKey, AnyPublicKeyVariant, AnySignature, AnySignatureVariant};
+
+        let pk = AnyPublicKey::new(AnyPublicKeyVariant::SlhDsaSha2_128s, vec![0x11u8; 32]);
+        let pk_bcs = pk.to_bcs_bytes();
+        let sig = AnySignature::new(AnySignatureVariant::SlhDsaSha2_128s, vec![0xAAu8; 7856]);
+        let sig_bcs = sig.to_bcs_bytes();
+
+        let auth = AccountAuthenticator::single_key(pk_bcs.clone(), sig_bcs);
+        let sanitized = auth.for_simulate_endpoint();
+
+        let AccountAuthenticator::SingleKey {
+            public_key,
+            signature,
+        } = sanitized
+        else {
+            panic!("expected SLH-DSA SingleKey authenticator to be preserved for simulation");
+        };
+
+        assert_eq!(public_key, pk_bcs);
+        assert_eq!(signature.len(), 1 + 2 + 7856);
+        assert_eq!(
+            signature[0], 4,
+            "AnySignature::SlhDsa_Sha2_128s variant tag"
+        );
+        assert_eq!(&signature[1..3], &[0xB0, 0x3D], "ULEB128(7856)");
+        assert!(signature[3..].iter().all(|&b| b == 0));
+
+        let parsed = AnySignature::from_bcs_bytes(&signature).unwrap();
+        assert_eq!(parsed.variant, AnySignatureVariant::SlhDsaSha2_128s);
+        assert_eq!(parsed.bytes.len(), 7856);
+        assert!(parsed.bytes.iter().all(|&b| b == 0));
     }
 }

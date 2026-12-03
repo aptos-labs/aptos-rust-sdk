@@ -14,25 +14,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SlhDsaSha2128sSignature` (48-byte three-seed private key, 32-byte public
   key, 7,856-byte signature), `SlhDsaSha2128sAccount` (SingleKey), SLH keys
   inside `MultiKeyAccount`, and BIP-39 derivation via
-  `Mnemonic::derive_slh_dsa_sha2_128s_key` using the TypeScript SDK's
-  SLIP-0010-style `"SLH-DSA-SHA2-128s seed"` hardened derivation (the TS
-  HD test vectors are ported as tests). Behind the new opt-in
-  `slh-dsa-sha2-128s` feature (also in `full`), mirroring the TS SDK's
-  optional `@noble/post-quantum` dependency. On-chain verification of these
-  transactions is feature-gated (Aptos feature flag 107), so they only
-  verify on networks where that feature is enabled.
+  `Mnemonic::derive_slh_dsa_sha2_128s_key` /
+  `Mnemonic::derive_slh_dsa_sha2_128s_key_at_path` (requiring a 5-segment
+  fully hardened Aptos path `m/44'/637'/a'/c'/i'`, using the cross-SDK
+  SLIP-0010-style `"SLH-DSA-SHA2-128s seed"` hardened derivation). Behind
+  the new opt-in `slh-dsa-sha2-128s` feature (also in `full`), mirroring
+  the TS SDK's optional `@noble/post-quantum` dependency. On-chain
+  verification of these transactions is feature-gated (Aptos feature flag
+  107), so they only verify on networks where that feature is enabled.
 - `AnyPublicKeyVariant::FederatedKeyless` (4) and
   `AnyPublicKeyVariant::SlhDsaSha2_128s` (5), matching the on-chain
   `AnyPublicKey` enum.
 
 ### Changed
-- `AnySignature.variant` is now typed as the new `AnySignatureVariant`
-  enum instead of `AnyPublicKeyVariant`. `AnyPublicKey` and `AnySignature`
-  are different on-chain enums whose indices diverge (SLH-DSA-SHA2-128s is
-  public-key variant 5 but signature variant 4), so sharing one enum made
-  the SLH wire format unrepresentable. Callers constructing or matching on
-  `AnySignature::new(...)` / `sig.variant` must use `AnySignatureVariant`;
-  BCS bytes for all previously supported schemes are unchanged.
+- **Breaking (requires minor release `0.9.0`)**: `AnySignature.variant` is
+  now typed as the new `AnySignatureVariant` enum instead of
+  `AnyPublicKeyVariant`, and both `AnyPublicKeyVariant` and
+  `AnySignatureVariant` are marked `#[non_exhaustive]`. `AnyPublicKey` and
+  `AnySignature` are different on-chain enums whose indices diverge
+  (SLH-DSA-SHA2-128s is public-key variant 5 but signature variant 4), so
+  sharing one enum made the SLH wire format unrepresentable, and marking
+  both enums `#[non_exhaustive]` allows adding future on-chain variants
+  without another breaking change. Callers constructing or matching on
+  `AnySignature::new(...)` / `sig.variant` must use `AnySignatureVariant`
+  and include a wildcard `_` arm when matching either enum; BCS bytes for
+  all previously supported schemes are unchanged.
+- `AccountAuthenticator::for_simulate_endpoint` now preserves `SingleKey`
+  authenticators for SLH-DSA-SHA2-128s accounts with a BCS-encoded
+  7,856-byte zeroed `AnySignature` instead of rewriting them to
+  `NoAccountAuthenticator`. Collapsing SLH-DSA `SingleKey` authenticators
+  dropped ~7.9 KB from the simulated transaction payload and caused
+  `Aptos::simulate` / `Aptos::estimate_gas` to under-estimate gas; other
+  `SingleKey` variants continue to collapse to `NoAccountAuthenticator`.
+- `DerivationPath::from_str` now rejects signed numeric segments such as
+  `+0'` in addition to `-1'`.
 - Updated all dependencies to their latest versions, including the
   breaking (major / 0.x) upgrades `rand` 0.8 → 0.10, `ed25519-dalek`
   2.2 → 3.0, `bip39` 2.2 → 3.0, `sha2` 0.10 → 0.11, `sha3` 0.10 → 0.12,

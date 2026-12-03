@@ -235,6 +235,12 @@ impl std::str::FromStr for DerivationPath {
                 (raw, false)
             };
 
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(AptosError::KeyDerivation(format!(
+                    "invalid numeric component '{raw}' in derivation path: {path}"
+                )));
+            }
+
             let index: u32 = digits.parse().map_err(|_| {
                 AptosError::KeyDerivation(format!(
                     "invalid numeric component '{raw}' in derivation path: {path}"
@@ -485,28 +491,34 @@ impl Mnemonic {
         self.derive_slh_dsa_sha2_128s_key_at_path(&DerivationPath::aptos_slh_dsa_sha2_128s(index)?)
     }
 
-    /// Derives an SLH-DSA-SHA2-128s private key at a custom path.
+    /// Derives an SLH-DSA-SHA2-128s private key at a custom Aptos path.
     ///
-    /// All components of `path` must be hardened (SLH-DSA admits no
-    /// non-hardened child derivation), matching the TypeScript SDK's
-    /// `fromDerivationPath`, which rejects non-hardened paths.
+    /// Requires a 5-segment fully hardened Aptos BIP-44 path of the form
+    /// `m/44'/637'/a'/c'/i'` (matching the cross-SDK SLH-DSA derivation-path
+    /// rule). SLH-DSA admits no non-hardened child derivation, and paths with
+    /// a different length, purpose, or coin type are rejected.
     ///
     /// # Errors
     ///
-    /// Returns an error if the path contains a non-hardened component or if
-    /// key derivation fails.
+    /// Returns [`AptosError::KeyDerivation`] if `path` is not a 5-segment
+    /// fully hardened `m/44'/637'/a'/c'/i'` path or if key derivation fails.
     #[cfg(feature = "slh-dsa-sha2-128s")]
     pub fn derive_slh_dsa_sha2_128s_key_at_path(
         &self,
         path: &DerivationPath,
     ) -> AptosResult<crate::crypto::SlhDsaSha2128sPrivateKey> {
-        if !path.is_fully_hardened() {
+        let components = path.components();
+        if components.len() != 5
+            || !path.is_fully_hardened()
+            || components[0].index() != BIP44_PURPOSE
+            || components[1].index() != APTOS_COIN_TYPE
+        {
             return Err(AptosError::KeyDerivation(format!(
-                "SLH-DSA-SHA2-128s derivation requires every path component to be hardened; got {path}"
+                "SLH-DSA-SHA2-128s derivation requires a 5-segment hardened Aptos BIP-44 path m/44'/637'/a'/c'/i'; got {path}"
             )));
         }
         let mut seed = self.to_seed()?;
-        let encoded: Vec<u32> = path.components().iter().map(|c| c.encoded()).collect();
+        let encoded: Vec<u32> = components.iter().map(|c| c.encoded()).collect();
         let key = crate::crypto::SlhDsaSha2128sPrivateKey::from_seed_and_path(&seed, &encoded);
         zeroize::Zeroize::zeroize(&mut seed);
         Ok(key)
@@ -991,6 +1003,54 @@ mod tests {
             .derive_slh_dsa_sha2_128s_key_at_path(&path)
             .unwrap_err();
         assert!(matches!(err, AptosError::KeyDerivation(_)));
+    }
+
+    #[test]
+    #[cfg(feature = "slh-dsa-sha2-128s")]
+    fn test_derive_slh_dsa_sha2_128s_enforces_aptos_five_segment_hardened_path() {
+        let mnemonic = Mnemonic::from_phrase(TEST_PHRASE).unwrap();
+
+        // Valid m/44'/637'/a'/c'/i' with arbitrary hardened a/c/i succeeds.
+        let valid_default = DerivationPath::from_str("m/44'/637'/0'/0'/0'").unwrap();
+        let key_default = mnemonic
+            .derive_slh_dsa_sha2_128s_key_at_path(&valid_default)
+            .unwrap();
+        assert_eq!(
+            key_default.to_bytes(),
+            mnemonic.derive_slh_dsa_sha2_128s_key(0).unwrap().to_bytes()
+        );
+
+        let valid_custom = DerivationPath::from_str("m/44'/637'/2'/1'/5'").unwrap();
+        let key_custom = mnemonic
+            .derive_slh_dsa_sha2_128s_key_at_path(&valid_custom)
+            .unwrap();
+        assert_ne!(key_default.to_bytes(), key_custom.to_bytes());
+
+        // Reject anything other than 5 hardened segments starting with 44'/637'.
+        for invalid in [
+            "m/0'",
+            "m/44'/637'/0'/0'",
+            "m/44'/637'/0'/0'/0'/0'",
+            "m/45'/637'/0'/0'/0'",
+            "m/44'/0'/0'/0'/0'",
+            "m/44'/637'/0'/0'/0",
+            "m/44'/637'/0'/0/0'",
+            "m/44/637'/0'/0'/0'",
+        ] {
+            let path = DerivationPath::from_str(invalid).unwrap();
+            let err = mnemonic
+                .derive_slh_dsa_sha2_128s_key_at_path(&path)
+                .unwrap_err();
+            assert!(
+                matches!(err, AptosError::KeyDerivation(_)),
+                "expected KeyDerivation error for {invalid}, got {err:?}"
+            );
+        }
+
+        // Reject bare 'm' and signed numeric segments at parse time.
+        assert!(DerivationPath::from_str("m").is_err());
+        assert!(DerivationPath::from_str("m/44'/637'/+0'/0'/0'").is_err());
+        assert!(DerivationPath::from_str("m/44'/637'/-1'/0'/0'").is_err());
     }
 
     #[test]

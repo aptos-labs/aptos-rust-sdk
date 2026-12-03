@@ -22,6 +22,7 @@ pub const MIN_THRESHOLD: u8 = 1;
 /// Variant indices must match the on-chain `AnyPublicKey` enum in
 /// `aptos-core` (`types/src/transaction/authenticator.rs`) exactly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 #[repr(u8)]
 pub enum AnyPublicKeyVariant {
     /// Ed25519 public key.
@@ -73,6 +74,7 @@ impl AnyPublicKeyVariant {
 /// it is variant **5** in [`AnyPublicKeyVariant`]. Keeping the two enums
 /// distinct is what makes the SLH-DSA wire format representable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 #[repr(u8)]
 pub enum AnySignatureVariant {
     /// Ed25519 signature.
