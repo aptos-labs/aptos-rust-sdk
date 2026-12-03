@@ -6,6 +6,9 @@
 #[cfg(feature = "ed25519")]
 mod wire_format;
 
+#[cfg(feature = "slh-dsa-sha2-128s")]
+mod slh_dsa_vectors;
+
 #[cfg(feature = "ed25519")]
 mod crypto_tests {
     use aptos_sdk::crypto::Ed25519PrivateKey;

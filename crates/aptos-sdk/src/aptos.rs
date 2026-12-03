@@ -2513,6 +2513,64 @@ mod tests {
         assert_eq!(result.gas_used(), 1500);
     }
 
+    #[cfg(all(feature = "ed25519", feature = "slh-dsa-sha2-128s"))]
+    #[tokio::test]
+    async fn test_simulate_with_slh_dsa_account_includes_signature_placeholder() {
+        use crate::account::Account as _;
+        use crate::transaction::authenticator::{AccountAuthenticator, TransactionAuthenticator};
+
+        let server = MockServer::start().await;
+        mount_build_flow(&server, 0, 4).await;
+        mount_simulate(&server).await;
+
+        let aptos = create_mock_aptos(&server);
+        let account = crate::account::SlhDsaSha2128sAccount::from_private_key(
+            crate::crypto::slh_dsa_sha2_128s::test_support::fixture()
+                .private_key
+                .clone(),
+        );
+        let payload = crate::transaction::EntryFunction::apt_transfer(AccountAddress::ONE, 1000)
+            .unwrap()
+            .into();
+
+        let result = aptos.simulate(&account, payload).await.unwrap();
+        assert!(result.success());
+
+        let requests = server.received_requests().await.unwrap();
+        let sim_req = requests
+            .iter()
+            .find(|r| r.url.path() == "/v1/transactions/simulate")
+            .expect("expected POST /v1/transactions/simulate");
+
+        let mut expected_sig = Vec::with_capacity(1 + 2 + 7856);
+        expected_sig.push(4);
+        expected_sig.extend_from_slice(&[0xB0, 0x3D]);
+        expected_sig.extend(std::iter::repeat_n(0u8, 7856));
+
+        let expected_auth = TransactionAuthenticator::single_sender(
+            AccountAuthenticator::single_key(account.public_key_bytes(), expected_sig.clone()),
+        );
+        let expected_auth_bytes = aptos_bcs::to_bytes(&expected_auth).unwrap();
+        // Exact wire layout: SingleSender(4) || SingleKey(2) || AnyPublicKey(34) || AnySignature(7859).
+        assert_eq!(expected_auth_bytes.len(), 2 + 34 + 1 + 2 + 7856);
+        assert_eq!(&expected_auth_bytes[..2], &[4, 2]);
+        assert_eq!(
+            &expected_auth_bytes[2..36],
+            account.public_key_bytes().as_slice()
+        );
+        assert_eq!(&expected_auth_bytes[36..], expected_sig.as_slice());
+
+        assert!(
+            sim_req.body.len() > 7856,
+            "simulate request body ({} bytes) must carry the 7,856-byte SLH-DSA signature placeholder",
+            sim_req.body.len()
+        );
+        assert!(
+            sim_req.body.ends_with(&expected_auth_bytes),
+            "simulate request body must end with SingleSender(SingleKey(pk, zeroed 7,856-byte SLH-DSA sig))"
+        );
+    }
+
     #[cfg(feature = "ed25519")]
     #[tokio::test]
     async fn test_estimate_gas() {
