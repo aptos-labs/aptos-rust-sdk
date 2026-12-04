@@ -839,6 +839,42 @@ impl MultiKeySignature {
         })
     }
 
+    /// Creates a multi-key signature for a [`MultiKeyPublicKey`] with
+    /// `num_keys` keys, encoding the signer `BitVec` with exactly
+    /// `ceil(num_keys / 8)` bytes.
+    ///
+    /// This is the canonical layout aptos-core produces
+    /// (`BitVec::with_num_bits(num_keys)`), so transactions signed this way
+    /// are byte-for-byte (and hash-for-hash) identical to those built by
+    /// aptos-core and the other Aptos SDKs. [`Self::new`] always writes a
+    /// 4-byte `BitVec`, which the chain also accepts but which yields
+    /// different transaction bytes and hash.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AptosError::InvalidSignature`] for anything [`Self::new`]
+    /// rejects, if `num_keys` is 0 or greater than 32, or if a signer index
+    /// is `>= num_keys`.
+    #[allow(clippy::cast_possible_truncation)] // num_keys <= MAX_NUM_OF_KEYS (32)
+    pub fn new_for_num_keys(
+        signatures: Vec<(u8, AnySignature)>,
+        num_keys: usize,
+    ) -> AptosResult<Self> {
+        if num_keys == 0 || num_keys > MAX_NUM_OF_KEYS {
+            return Err(AptosError::InvalidSignature(format!(
+                "number of keys {num_keys} must be 1..={MAX_NUM_OF_KEYS}"
+            )));
+        }
+        if let Some((index, _)) = signatures.iter().find(|(i, _)| *i as usize >= num_keys) {
+            return Err(AptosError::InvalidSignature(format!(
+                "signer index {index} out of bounds for {num_keys} keys"
+            )));
+        }
+        let mut sig = Self::new(signatures)?;
+        sig.bitmap_len = num_keys.div_ceil(8) as u8;
+        Ok(sig)
+    }
+
     /// Returns the number of signatures.
     pub fn num_signatures(&self) -> usize {
         self.signatures.len()
@@ -1319,6 +1355,40 @@ mod tests {
 
         assert_eq!(multi_pk.threshold(), restored.threshold());
         assert_eq!(multi_pk.num_keys(), restored.num_keys());
+    }
+
+    #[test]
+    fn test_multi_key_signature_new_for_num_keys_uses_canonical_bitvec_len() {
+        let sig = || AnySignature::new(AnySignatureVariant::Ed25519, vec![0x11; 64]);
+
+        // 2 keys -> 1-byte BitVec (aptos-core `BitVec::with_num_bits(2)`).
+        let two = MultiKeySignature::new_for_num_keys(vec![(1, sig()), (0, sig())], 2).unwrap();
+        let bytes = two.to_bytes();
+        assert_eq!(&bytes[bytes.len() - 2..], &[0x01, 0xC0]);
+        assert_eq!(
+            MultiKeySignature::from_bytes(&bytes).unwrap().to_bytes(),
+            bytes
+        );
+
+        // 9 keys -> 2 bytes; 32 keys -> 4 bytes (same as `new`).
+        let nine = MultiKeySignature::new_for_num_keys(vec![(8, sig())], 9).unwrap();
+        assert_eq!(&nine.to_bytes()[..1], &[1]);
+        assert_eq!(
+            nine.to_bytes().last_chunk::<3>().unwrap(),
+            &[0x02, 0x00, 0x80]
+        );
+        let all = MultiKeySignature::new_for_num_keys(vec![(31, sig())], 32).unwrap();
+        assert_eq!(
+            all.to_bytes(),
+            MultiKeySignature::new(vec![(31, sig())])
+                .unwrap()
+                .to_bytes()
+        );
+
+        // Index outside the key set, or an invalid key count, is rejected.
+        assert!(MultiKeySignature::new_for_num_keys(vec![(2, sig())], 2).is_err());
+        assert!(MultiKeySignature::new_for_num_keys(vec![(0, sig())], 0).is_err());
+        assert!(MultiKeySignature::new_for_num_keys(vec![(0, sig())], 33).is_err());
     }
 
     #[test]

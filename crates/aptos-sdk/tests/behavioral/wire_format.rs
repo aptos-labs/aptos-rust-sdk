@@ -446,14 +446,16 @@ fn account_authenticator_multi_key_bcs_layout_is_pinned() {
     );
 
     // MultiKeySignature BCS = ULEB128(n) || BCS(AnySignature)0 || ... ||
-    //   BitVec(4) = ULEB128(4) || 4 bytes
+    //   BitVec = ULEB128(ceil(num_keys / 8)) || bitmap bytes; for 3 keys
+    //   that is ULEB128(1) || 1 byte, matching aptos-core's
+    //   `BitVec::with_num_bits(3)`.
     //   AnySignature::Ed25519   = 0x00 || ULEB128(64) || 64B
     //   AnySignature::Secp256k1 = 0x01 || ULEB128(64) || 64B
     //   For a 2-of-3 with signers at indices 0 and 1 (first two owned keys),
-    //   the bitmap is 0xc0 0x00 0x00 0x00 (MSB-first).
+    //   the bitmap is 0xc0 (MSB-first).
     let sig_bytes: Vec<u8> =
         <MultiKeyAccount as Account>::sign(&account, b"fixture message").unwrap();
-    let expected_sig_len = 1 + (1 + 1 + 64) + (1 + 1 + 64) + 1 + 4;
+    let expected_sig_len = 1 + (1 + 1 + 64) + (1 + 1 + 64) + 1 + 1;
     assert_eq!(
         sig_bytes.len(),
         expected_sig_len,
@@ -463,12 +465,12 @@ fn account_authenticator_multi_key_bcs_layout_is_pinned() {
     assert_eq!(sig_bytes[1], 0x00, "first signature variant = Ed25519");
     // Second signature at offset 1 + (1+1+64) = 67
     assert_eq!(sig_bytes[67], 0x01, "second signature variant = Secp256k1");
-    // BitVec at the end: ULEB128(4) || 4 bytes
-    let bitvec_offset = sig_bytes.len() - 5;
-    assert_eq!(sig_bytes[bitvec_offset], 4u8, "BitVec ULEB128(4) header");
+    // BitVec at the end: ULEB128(1) || 1 byte
+    let bitvec_offset = sig_bytes.len() - 2;
+    assert_eq!(sig_bytes[bitvec_offset], 1u8, "BitVec ULEB128(1) header");
     assert_eq!(
         &sig_bytes[bitvec_offset + 1..],
-        &[0xc0, 0x00, 0x00, 0x00],
+        &[0xc0],
         "MultiKey bitmap MSB-first: signers 0 and 1 only",
     );
 
