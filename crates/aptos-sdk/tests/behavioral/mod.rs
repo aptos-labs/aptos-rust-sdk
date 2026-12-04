@@ -7,6 +7,8 @@
 mod wire_format;
 
 #[cfg(feature = "slh-dsa-sha2-128s")]
+mod slh_dsa_signed_txn_vectors;
+#[cfg(feature = "slh-dsa-sha2-128s")]
 mod slh_dsa_vectors;
 
 #[cfg(feature = "ed25519")]
