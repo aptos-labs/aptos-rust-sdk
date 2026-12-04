@@ -93,6 +93,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rustup on their next build.
 
 ### Fixed
+- `AccountAuthenticator`'s `Deserialize` (and therefore deserializing a
+  `TransactionAuthenticator` or `SignedTransaction` with
+  `aptos_bcs::from_bytes`) now reads the on-chain BCS layout for the
+  `SingleKey` and `MultiKey` variants, i.e. exactly what the SDK's own
+  `Serialize` / `SignedTransaction::to_bcs` writes. Previously it expected a
+  private length-prefixed layout, so parsing any SingleKey/MultiKey signed
+  transaction (from the SDK itself, aptos-core or another SDK) failed with
+  `RemainingInput` or similar BCS errors. Keyless public keys/signatures and
+  bare (non-WebAuthn) secp256r1 `AnySignature`s are rejected, as they are
+  not valid/supported on-chain forms.
 - `Aptos::simulate`, `estimate_gas`, `simulate_and_submit` and
   `simulate_submit_and_wait` (and their zero-signature helpers, including
   the SLH-DSA-SHA2-128s placeholder) were gated on the `ed25519` feature
