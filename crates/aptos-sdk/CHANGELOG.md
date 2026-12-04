@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [unreleased]
 
 ### Added
+- `MultiKeySignature::new_for_num_keys(signatures, num_keys)`, which
+  encodes the signer `BitVec` with `ceil(num_keys / 8)` bytes like
+  aptos-core.
 - SLH-DSA-SHA2-128s post-quantum signature support (AIP-137), modeled on
   `aptos-ts-sdk` PR #802 / PR #1000 and matching `aptos-core`'s on-chain
   types: `SlhDsaSha2128sPrivateKey` / `SlhDsaSha2128sPublicKey` /
@@ -32,6 +35,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   aptos-core's `max_transaction_size_in_bytes`).
 
 ### Changed
+- `MultiKeyAccount::sign_message` / `sign_with_indices` (and so
+  `Account::sign`, `sign_transaction` and every high-level signing helper)
+  now encode the MultiKey signer `BitVec` with `ceil(num_keys / 8)` bytes
+  (e.g. 1 byte for up to 8 keys), the canonical layout aptos-core's
+  `MultiKeyAuthenticator` produces, instead of always 4 bytes. Both forms
+  are accepted on chain and the signatures themselves are unchanged, but
+  MultiKey transactions signed by this SDK are now byte- and hash-identical
+  to aptos-core's and the other Aptos SDKs' (previously the transaction
+  hash differed from the one those compute for the same transaction).
+  `MultiKeySignature::new` / `MultiKeyAccount::aggregate_signatures`, which
+  do not know the key count, still write 4 bytes.
 - `MultiKeyAccount` now enforces the 64 KiB maximum transaction size for
   SLH-DSA-SHA2-128s signatures, which are ~7.9 KB each so at most 8 fit.
   `MultiKeyAccount::new` / `from_keys` return `InvalidPublicKey` when every

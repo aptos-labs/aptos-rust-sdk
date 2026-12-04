@@ -456,7 +456,7 @@ impl MultiKeyAccount {
             .map(|(index, key)| (*index, key.sign(message)))
             .collect();
 
-        let signature = MultiKeySignature::new(signatures)?;
+        let signature = MultiKeySignature::new_for_num_keys(signatures, self.num_keys())?;
         self.ensure_signature_fits(&signature)?;
         Ok(signature)
     }
@@ -503,7 +503,7 @@ impl MultiKeyAccount {
             .map(|(index, key)| (index, key.sign(message)))
             .collect();
 
-        let signature = MultiKeySignature::new(signatures)?;
+        let signature = MultiKeySignature::new_for_num_keys(signatures, self.num_keys())?;
         self.ensure_signature_fits(&signature)?;
         Ok(signature)
     }
