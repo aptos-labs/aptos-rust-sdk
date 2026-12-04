@@ -503,7 +503,6 @@ impl Aptos {
     ///
     /// Returns an error if building the transaction fails, signing fails, simulation fails,
     /// or the simulation response cannot be parsed.
-    #[cfg(feature = "ed25519")]
     pub async fn simulate<A: Account>(
         &self,
         account: &A,
@@ -651,7 +650,6 @@ impl Aptos {
     ///
     /// Returns an error if simulation fails or if the simulation indicates the transaction
     /// would fail (returns [`AptosError::SimulationFailed`]).
-    #[cfg(feature = "ed25519")]
     pub async fn estimate_gas<A: Account>(
         &self,
         account: &A,
@@ -686,7 +684,6 @@ impl Aptos {
     /// Returns an error if building the transaction fails, signing fails, simulation fails,
     /// the simulation indicates the transaction would fail (returns [`AptosError::SimulationFailed`]),
     /// or transaction submission fails.
-    #[cfg(feature = "ed25519")]
     pub async fn simulate_and_submit<A: Account>(
         &self,
         account: &A,
@@ -723,7 +720,6 @@ impl Aptos {
     /// the simulation indicates the transaction would fail (returns [`AptosError::SimulationFailed`]),
     /// submission fails, the transaction times out waiting for commitment, or the transaction
     /// execution fails.
-    #[cfg(feature = "ed25519")]
     pub async fn simulate_submit_and_wait<A: Account>(
         &self,
         account: &A,
@@ -1246,15 +1242,15 @@ impl Aptos {
     }
 }
 
-// The simulation helpers below are only reachable from `Aptos::simulate`,
-// which is `#[cfg(feature = "ed25519")]`. Mirror that gate on the helpers so
-// `cargo clippy -p aptos-sdk --no-default-features` does not flag them as
-// dead code.
+// The simulation helpers below back `Aptos::simulate` and friends. They are
+// deliberately *not* gated on any signature-scheme feature: they only build
+// zeroed authenticators from the account's public-key bytes, so e.g. an
+// SLH-DSA-only build (`--no-default-features --features slh-dsa-sha2-128s`)
+// can still simulate.
 
 // Backticks on every identifier in this module-internal doc comment keep
 // `clippy::doc_markdown` happy and make the rendering clearer too.
 
-#[cfg(feature = "ed25519")]
 /// Builds a [`TransactionAuthenticator`] containing the account's real
 /// public key paired with an **all-zero** signature of the correct shape
 /// for the account's signature scheme.
@@ -1398,14 +1394,12 @@ fn build_zero_signed_authenticator<A: Account>(
 /// Builds a BCS-encoded zero `AnySignature` whose variant tag matches the
 /// `AnyPublicKey` carried by the given `SingleKey` pubkey blob. Returns
 /// `None` for unknown variants.
-#[cfg(feature = "ed25519")]
 fn zero_any_signature_for_pubkey(any_public_key_bcs: &[u8]) -> Option<Vec<u8>> {
     let variant = *any_public_key_bcs.first()?;
     zero_any_signature_for_variant(variant)
 }
 
 /// Builds a BCS-encoded zero `AnySignature` for the given variant tag.
-#[cfg(feature = "ed25519")]
 fn zero_any_signature_for_variant(variant: u8) -> Option<Vec<u8>> {
     // For all SDK-supported variants, the inner signature payload is 64
     // bytes (Ed25519, Secp256k1Ecdsa, and -- in the SDK's representation
@@ -1439,7 +1433,6 @@ fn zero_any_signature_for_variant(variant: u8) -> Option<Vec<u8>> {
 /// Parses a `BCS(MultiKeyPublicKey)` blob into its variant tags and threshold.
 ///
 /// Wire layout: `num_keys || (variant || ULEB128(len) || bytes) * n || threshold`.
-#[cfg(feature = "ed25519")]
 fn parse_multi_key_pubkey(bytes: &[u8]) -> AptosResult<(Vec<u8>, u8)> {
     if bytes.is_empty() {
         return Err(crate::error::AptosError::transaction(
@@ -1480,7 +1473,6 @@ fn parse_multi_key_pubkey(bytes: &[u8]) -> AptosResult<(Vec<u8>, u8)> {
 }
 
 /// Minimal ULEB128 decoder local to the simulation helper.
-#[cfg(feature = "ed25519")]
 fn decode_uleb128_internal(bytes: &[u8]) -> AptosResult<(usize, usize)> {
     let mut value: usize = 0;
     let mut shift = 0;
@@ -2513,7 +2505,10 @@ mod tests {
         assert_eq!(result.gas_used(), 1500);
     }
 
-    #[cfg(all(feature = "ed25519", feature = "slh-dsa-sha2-128s"))]
+    // Gated on `slh-dsa-sha2-128s` only (not `ed25519`): this is the test
+    // that proves simulation works in an SLH-only build
+    // (`--no-default-features --features slh-dsa-sha2-128s`).
+    #[cfg(feature = "slh-dsa-sha2-128s")]
     #[tokio::test]
     async fn test_simulate_with_slh_dsa_account_includes_signature_placeholder() {
         use crate::account::Account as _;
