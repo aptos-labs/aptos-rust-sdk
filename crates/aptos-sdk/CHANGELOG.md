@@ -80,6 +80,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unaffected; contributors will pick up 1.99.1 automatically via
   rustup on their next build.
 
+### Fixed
+- `MultiKeySignature::from_bytes` now parses strictly like the chain's BCS
+  decoder. Before, it read the bitmap from the end of the buffer and
+  silently ignored stray bytes between the last signature and the `BitVec`,
+  and it rejected chain-produced signatures whose `BitVec` is shorter than
+  4 bytes (aptos-core encodes `ceil(num_keys / 8)` bytes, e.g. 1 byte for
+  <= 8 keys) with "expected BCS BitVec length prefix = 4". It now parses
+  forward, accepts a 1-4 byte `BitVec` and keeps its length on
+  re-serialization, and rejects trailing bytes, `BitVec`s longer than
+  4 bytes, and SLH-DSA-SHA2-128s signatures that are not exactly 7,856
+  bytes. SDK-built signatures still use a 4-byte `BitVec` (unchanged bytes).
+- `ULEB128` lengths in `AnyPublicKey::from_bcs_bytes`,
+  `AnySignature::from_bcs_bytes`, `MultiKeyPublicKey::from_bytes` and
+  `MultiKeySignature::from_bytes` must now be canonical (minimal) and fit
+  in a `u32`, matching BCS. Non-canonical encodings such as `[0x80, 0x00]`
+  used to be accepted, even though the chain rejects them.
+- `MultiKeyPublicKey::from_bytes` now rejects trailing bytes after the
+  threshold, and `MultiKeyPublicKey::new` rejects SLH-DSA-SHA2-128s keys
+  that are not exactly 32 bytes. Such keys used to be accepted and then
+  produced an address that could never authenticate on-chain.
+
 ### Security
 - SLH-DSA-SHA2-128s private-key construction no longer leaves unzeroized
   copies of the secret seeds behind: the stack buffer in

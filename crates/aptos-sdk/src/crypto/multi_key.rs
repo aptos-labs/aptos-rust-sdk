@@ -17,6 +17,13 @@ const _: () = assert!(MAX_NUM_OF_KEYS <= u8::MAX as usize);
 /// Minimum threshold (at least 1 signature required).
 pub const MIN_THRESHOLD: u8 = 1;
 
+/// SLH-DSA-SHA2-128s public key length; the chain rejects any other length.
+/// Defined here (not imported) so the wire-level check is independent of the
+/// `slh-dsa-sha2-128s` feature.
+const SLH_DSA_SHA2_128S_PUBLIC_KEY_LEN: usize = 32;
+/// SLH-DSA-SHA2-128s signature length; the chain rejects any other length.
+const SLH_DSA_SHA2_128S_SIGNATURE_LEN: usize = 7856;
+
 /// Supported signature schemes for multi-key.
 ///
 /// Variant indices must match the on-chain `AnyPublicKey` enum in
@@ -462,17 +469,25 @@ pub(crate) fn uleb128_encode(mut value: usize) -> Vec<u8> {
 }
 
 /// Decodes a `ULEB128` value from bytes, returning `(value, bytes_consumed)`.
+///
+/// Matches the BCS decoder `aptos-core` uses for sequence lengths: the value
+/// must fit in a `u32` and the encoding must be canonical (minimal), i.e. a
+/// multi-byte encoding may not end in a `0x00` byte (`[0x80, 0x00]` for 0 is
+/// rejected). Returns `None` for unterminated, overflowing, or non-canonical
+/// input.
 fn uleb128_decode(bytes: &[u8]) -> Option<(usize, usize)> {
-    let mut result: usize = 0;
-    let mut shift = 0;
-    for (i, &byte) in bytes.iter().enumerate() {
-        result |= ((byte & 0x7F) as usize) << shift;
+    let mut result: u64 = 0;
+    // A u32 needs at most 5 ULEB128 bytes.
+    for (i, &byte) in bytes.iter().take(5).enumerate() {
+        result |= u64::from(byte & 0x7F) << (7 * i);
         if byte & 0x80 == 0 {
-            return Some((result, i + 1));
-        }
-        shift += 7;
-        if shift >= 64 {
-            return None; // Overflow
+            if i > 0 && byte == 0 {
+                return None; // Non-canonical: redundant trailing zero group.
+            }
+            if result > u64::from(u32::MAX) {
+                return None; // Overflow: BCS lengths are u32.
+            }
+            return usize::try_from(result).ok().map(|v| (v, i + 1));
         }
     }
     None
@@ -515,6 +530,7 @@ impl MultiKeyPublicKey {
     /// - More than 32 public keys are provided
     /// - Threshold is 0
     /// - Threshold exceeds the number of keys
+    /// - An SLH-DSA-SHA2-128s key is not exactly 32 bytes
     pub fn new(public_keys: Vec<AnyPublicKey>, threshold: u8) -> AptosResult<Self> {
         if public_keys.is_empty() {
             return Err(AptosError::InvalidPublicKey(
@@ -539,6 +555,20 @@ impl MultiKeyPublicKey {
                 threshold,
                 public_keys.len()
             )));
+        }
+        for (index, pk) in public_keys.iter().enumerate() {
+            // The chain deserializes `AnyPublicKey::SlhDsa_Sha2_128s` with an
+            // exact 32-byte length check, so a wrong-length key would make the
+            // whole MultiKey (and its address) unusable on-chain.
+            if pk.variant == AnyPublicKeyVariant::SlhDsaSha2_128s
+                && pk.bytes.len() != SLH_DSA_SHA2_128S_PUBLIC_KEY_LEN
+            {
+                return Err(AptosError::InvalidPublicKey(format!(
+                    "SLH-DSA-SHA2-128s public key at index {index} must be \
+                     {SLH_DSA_SHA2_128S_PUBLIC_KEY_LEN} bytes, got {}",
+                    pk.bytes.len()
+                )));
+            }
         }
         Ok(Self {
             public_keys,
@@ -600,6 +630,7 @@ impl MultiKeyPublicKey {
     /// - Any public key variant byte is invalid
     /// - Any public key length or data is invalid
     /// - The threshold is invalid
+    /// - Trailing bytes follow the threshold
     pub fn from_bytes(bytes: &[u8]) -> AptosResult<Self> {
         // SECURITY: Limit individual key size to prevent DoS via large allocations
         // Largest supported key is uncompressed secp256k1/secp256r1 at 65 bytes
@@ -658,6 +689,11 @@ impl MultiKeyPublicKey {
         }
 
         let threshold = bytes[offset];
+        if offset + 1 != bytes.len() {
+            return Err(AptosError::InvalidPublicKey(
+                "trailing bytes after multi-key threshold".into(),
+            ));
+        }
 
         Self::new(public_keys, threshold)
     }
@@ -730,6 +766,11 @@ pub struct MultiKeySignature {
     /// bit 7 of byte 0, index 7 is bit 0 of byte 0, and so on. This matches
     /// aptos-core's `aptos_bitvec::BitVec` (`0b1000_0000 >> pos`); see `new`.
     bitmap: [u8; 4],
+    /// Number of `BitVec` bytes on the wire (1..=4). [`Self::new`] always
+    /// uses 4 (accepted by the chain); [`Self::from_bytes`] keeps the length
+    /// it parsed so chain-produced signatures (whose `BitVec` is
+    /// `ceil(num_keys / 8)` bytes) re-serialize byte-for-byte.
+    bitmap_len: u8,
 }
 
 impl MultiKeySignature {
@@ -791,7 +832,11 @@ impl MultiKeySignature {
             bitmap[byte_index] |= 0b1000_0000u8 >> bit_in_byte;
         }
 
-        Ok(Self { signatures, bitmap })
+        Ok(Self {
+            signatures,
+            bitmap,
+            bitmap_len: 4,
+        })
     }
 
     /// Returns the number of signatures.
@@ -839,65 +884,120 @@ impl MultiKeySignature {
             bytes.extend(sig.to_bcs_bytes());
         }
 
-        // BitVec BCS prefix: ULEB128(4).
-        bytes.push(4);
+        // BitVec BCS prefix: ULEB128(bitmap_len), bitmap_len <= 4.
+        bytes.push(self.bitmap_len);
         // Bitmap bytes.
-        bytes.extend_from_slice(&self.bitmap);
+        bytes.extend_from_slice(&self.bitmap[..self.bitmap_len as usize]);
 
         bytes
     }
 
-    /// Creates from bytes.
+    /// Creates from bytes (the BCS layout produced by [`Self::to_bytes`]).
+    ///
+    /// Parsing is strict, matching the chain's BCS decoder:
+    /// `ULEB128(num_sigs) || BCS(AnySignature) * num_sigs || ULEB128(n) || n bitmap bytes`,
+    /// with canonical `ULEB128` lengths and no bytes left over anywhere. The
+    /// `BitVec` may be 1 to 4 bytes long (the chain encodes `ceil(num_keys / 8)`
+    /// bytes; this SDK always writes 4).
     ///
     /// # Errors
     ///
     /// Returns [`AptosError::InvalidSignature`] if:
-    /// - The bytes are too short (fewer than 6 bytes: 1 `num_sigs` byte + a
-    ///   1-byte `BitVec` ULEB128 length prefix + 4 bitmap bytes)
-    /// - The number of signatures is invalid (0 or > 32)
-    /// - The bitmap doesn't match the number of signatures
     /// - The bytes are too short for the expected structure
-    /// - Any signature variant byte is invalid
-    /// - Any signature length or data is invalid
+    /// - The number of signatures is invalid (0 or > 32)
+    /// - Any `ULEB128` length is malformed or non-canonical
+    /// - Any signature variant byte is invalid, or a signature is too large
+    ///   (or, for SLH-DSA-SHA2-128s, not exactly 7,856 bytes)
+    /// - The `BitVec` is empty or longer than 4 bytes
+    /// - The bitmap doesn't match the number of signatures
+    /// - Trailing bytes follow the `BitVec`
     pub fn from_bytes(bytes: &[u8]) -> AptosResult<Self> {
         // SECURITY: Limit individual signature size to prevent DoS via large allocations.
         // Largest supported signature is SLH-DSA-SHA2-128s at 7,856 bytes.
-        const MAX_SIGNATURE_SIZE: usize = 7856;
+        const MAX_SIGNATURE_SIZE: usize = SLH_DSA_SHA2_128S_SIGNATURE_LEN;
+        // Max BitVec bytes for MAX_NUM_OF_KEYS (32) signers.
+        const MAX_BITMAP_LEN: usize = MAX_NUM_OF_KEYS / 8;
 
-        // Wire layout (matches `to_bytes`):
-        //   ULEB128(num_sigs) || sigs... || ULEB128(4) || 4 bitmap bytes
-        // Minimum length is 1 (num_sigs) + 1 (BitVec length prefix) + 4 (bitmap) = 6.
-        if bytes.len() < 6 {
+        if bytes.is_empty() {
             return Err(AptosError::InvalidSignature("bytes too short".into()));
         }
 
-        let num_sigs = bytes[0] as usize;
+        let (num_sigs, mut offset) = uleb128_decode(bytes).ok_or_else(|| {
+            AptosError::InvalidSignature("invalid ULEB128 signature count".into())
+        })?;
         if num_sigs == 0 || num_sigs > MAX_NUM_OF_KEYS {
             return Err(AptosError::InvalidSignature(format!(
                 "invalid number of signatures: {num_sigs}"
             )));
         }
 
-        // Read bitmap from the end. Last 4 bytes are the bitmap bytes; the byte
-        // just before is the ULEB128(4) length prefix from BCS(BitVec).
-        let bitmap_start = bytes.len() - 4;
-        let mut bitmap = [0u8; 4];
-        bitmap.copy_from_slice(&bytes[bitmap_start..]);
-        let bitvec_prefix_idx = bitmap_start.checked_sub(1).ok_or_else(|| {
-            AptosError::InvalidSignature("MultiKeySignature too short for BitVec prefix".into())
-        })?;
-        if bytes[bitvec_prefix_idx] != 4 {
-            return Err(AptosError::InvalidSignature(
-                "MultiKeySignature: expected BCS BitVec length prefix = 4".into(),
-            ));
+        // Parse the signatures in order.
+        let mut parsed = Vec::with_capacity(num_sigs);
+        for _ in 0..num_sigs {
+            if offset >= bytes.len() {
+                return Err(AptosError::InvalidSignature("bytes too short".into()));
+            }
+
+            let variant = AnySignatureVariant::from_byte(bytes[offset])?;
+            offset += 1;
+
+            let (len, len_bytes) = uleb128_decode(&bytes[offset..]).ok_or_else(|| {
+                AptosError::InvalidSignature("invalid ULEB128 length encoding".into())
+            })?;
+            offset += len_bytes;
+
+            if len > MAX_SIGNATURE_SIZE {
+                return Err(AptosError::InvalidSignature(format!(
+                    "signature size {len} exceeds maximum {MAX_SIGNATURE_SIZE}"
+                )));
+            }
+            if variant == AnySignatureVariant::SlhDsaSha2_128s
+                && len != SLH_DSA_SHA2_128S_SIGNATURE_LEN
+            {
+                return Err(AptosError::InvalidSignature(format!(
+                    "SLH-DSA-SHA2-128s signature must be {SLH_DSA_SHA2_128S_SIGNATURE_LEN} \
+                     bytes, got {len}"
+                )));
+            }
+
+            let sig_end = offset + len;
+            if sig_end > bytes.len() {
+                return Err(AptosError::InvalidSignature(
+                    "bytes too short for signature".into(),
+                ));
+            }
+
+            parsed.push(AnySignature::new(variant, bytes[offset..sig_end].to_vec()));
+            offset = sig_end;
         }
 
-        // Parse signatures
-        let mut offset = 1;
-        let mut signatures = Vec::with_capacity(num_sigs);
+        // BCS(BitVec) = ULEB128(n) || n bytes, and it must end the input.
+        let (bitmap_len, len_bytes) = uleb128_decode(&bytes[offset..]).ok_or_else(|| {
+            AptosError::InvalidSignature("invalid ULEB128 BitVec length prefix".into())
+        })?;
+        offset += len_bytes;
+        if bitmap_len == 0 || bitmap_len > MAX_BITMAP_LEN {
+            return Err(AptosError::InvalidSignature(format!(
+                "MultiKeySignature: BitVec length prefix must be 1..={MAX_BITMAP_LEN}, \
+                 got {bitmap_len}"
+            )));
+        }
+        let bitmap_end = offset + bitmap_len;
+        if bitmap_end > bytes.len() {
+            return Err(AptosError::InvalidSignature(
+                "bytes too short for BitVec".into(),
+            ));
+        }
+        if bitmap_end != bytes.len() {
+            return Err(AptosError::InvalidSignature(
+                "trailing bytes after MultiKeySignature BitVec".into(),
+            ));
+        }
+        let mut bitmap = [0u8; 4];
+        bitmap[..bitmap_len].copy_from_slice(&bytes[offset..bitmap_end]);
 
         // MSB-first bit order (matches aptos-core's `aptos_bitvec::BitVec`).
-        let mut signer_indices = Vec::new();
+        let mut signer_indices = Vec::with_capacity(num_sigs);
         #[allow(clippy::cast_possible_truncation)]
         for bit_pos in 0..(MAX_NUM_OF_KEYS as u8) {
             let byte_idx = (bit_pos / 8) as usize;
@@ -913,42 +1013,13 @@ impl MultiKeySignature {
             ));
         }
 
-        // Signatures occupy the range `[1, bitvec_prefix_idx)` -- everything
-        // between the leading num_sigs byte and the BCS BitVec length prefix.
-        let sigs_end = bitvec_prefix_idx;
-        for &index in &signer_indices {
-            if offset >= sigs_end {
-                return Err(AptosError::InvalidSignature("bytes too short".into()));
-            }
-
-            let variant = AnySignatureVariant::from_byte(bytes[offset])?;
-            offset += 1;
-
-            // Decode ULEB128 length
-            let (len, len_bytes) = uleb128_decode(&bytes[offset..sigs_end]).ok_or_else(|| {
-                AptosError::InvalidSignature("invalid ULEB128 length encoding".into())
-            })?;
-            offset += len_bytes;
-
-            if len > MAX_SIGNATURE_SIZE {
-                return Err(AptosError::InvalidSignature(format!(
-                    "signature size {len} exceeds maximum {MAX_SIGNATURE_SIZE}"
-                )));
-            }
-
-            if offset + len > sigs_end {
-                return Err(AptosError::InvalidSignature(
-                    "bytes too short for signature".into(),
-                ));
-            }
-
-            let sig_bytes = bytes[offset..offset + len].to_vec();
-            offset += len;
-
-            signatures.push((index, AnySignature::new(variant, sig_bytes)));
-        }
-
-        Ok(Self { signatures, bitmap })
+        let signatures = signer_indices.into_iter().zip(parsed).collect();
+        #[allow(clippy::cast_possible_truncation)] // bitmap_len <= 4
+        Ok(Self {
+            signatures,
+            bitmap,
+            bitmap_len: bitmap_len as u8,
+        })
     }
 }
 
@@ -1535,11 +1606,12 @@ mod tests {
 
     #[test]
     fn test_any_public_key_from_bcs_bytes_length_overflow() {
-        // variant byte + ULEB128(usize::MAX): start (1 + len_bytes) + len overflows.
+        // variant byte + ULEB128(usize::MAX): rejected at the length prefix,
+        // since BCS lengths must fit in a u32.
         let mut wire = vec![0u8];
         wire.extend(uleb128_encode(usize::MAX));
         let err = AnyPublicKey::from_bcs_bytes(&wire).unwrap_err();
-        assert!(err.to_string().contains("length overflow"));
+        assert!(err.to_string().contains("invalid length prefix"));
     }
 
     #[test]
@@ -1611,10 +1683,11 @@ mod tests {
 
     #[test]
     fn test_any_signature_from_bcs_bytes_length_overflow() {
+        // ULEB128(usize::MAX) exceeds u32: rejected at the length prefix.
         let mut wire = vec![0u8];
         wire.extend(uleb128_encode(usize::MAX));
         let err = AnySignature::from_bcs_bytes(&wire).unwrap_err();
-        assert!(err.to_string().contains("length overflow"));
+        assert!(err.to_string().contains("invalid length prefix"));
     }
 
     #[test]
@@ -1782,22 +1855,22 @@ mod tests {
 
     #[test]
     fn test_multi_key_signature_from_bytes_bad_bitvec_prefix() {
-        // BitVec length prefix must be 4; here it is 5.
-        let err = MultiKeySignature::from_bytes(&[1, 5, 0, 0, 0, 0]).unwrap_err();
+        // [num_sigs=1][variant=0][len=0][BitVec len=5 (> 4)][5 bytes]
+        let err = MultiKeySignature::from_bytes(&[1, 0, 0, 5, 0x80, 0, 0, 0, 0]).unwrap_err();
         assert!(err.to_string().contains("BitVec length prefix"));
     }
 
     #[test]
     fn test_multi_key_signature_from_bytes_bitmap_mismatch() {
-        // Declares 2 signatures but the bitmap has no bits set.
-        let err = MultiKeySignature::from_bytes(&[2, 4, 0, 0, 0, 0]).unwrap_err();
+        // Declares 2 (empty Ed25519) signatures but the bitmap has 1 bit set.
+        let err = MultiKeySignature::from_bytes(&[2, 0, 0, 0, 0, 4, 0x80, 0, 0, 0]).unwrap_err();
         assert!(err.to_string().contains("bitmap doesn't match"));
     }
 
     #[test]
     fn test_multi_key_signature_from_bytes_too_short_for_sig() {
-        // num_sigs=1, bitmap bit 0 set, but no room for the signature body.
-        let err = MultiKeySignature::from_bytes(&[1, 4, 0x80, 0, 0, 0]).unwrap_err();
+        // num_sigs=1 but nothing follows.
+        let err = MultiKeySignature::from_bytes(&[1]).unwrap_err();
         assert!(err.to_string().contains("bytes too short"));
     }
 
@@ -1810,8 +1883,8 @@ mod tests {
 
     #[test]
     fn test_multi_key_signature_from_bytes_invalid_sig_uleb() {
-        // [num_sigs=1][variant=0][0x80 unterminated][prefix=4][bitmap]
-        let err = MultiKeySignature::from_bytes(&[1, 0, 0x80, 4, 0x80, 0, 0, 0]).unwrap_err();
+        // [num_sigs=1][variant=0][0x80 unterminated]
+        let err = MultiKeySignature::from_bytes(&[1, 0, 0x80]).unwrap_err();
         assert!(err.to_string().contains("invalid ULEB128"));
     }
 
@@ -1898,5 +1971,178 @@ mod tests {
 
         let restored_pk = MultiKeyPublicKey::from_bytes(&multi_pk.to_bytes()).unwrap();
         assert_eq!(restored_pk.to_bytes(), multi_pk.to_bytes());
+    }
+
+    // ---- Strict (chain-BCS-matching) parsing ----
+
+    /// `[num_sigs=1][Ed25519 variant][ULEB128(64)][64 zero bytes]`.
+    fn one_ed25519_sig_body() -> Vec<u8> {
+        let mut out = vec![1, 0, 0x40];
+        out.extend(std::iter::repeat_n(0u8, 64));
+        out
+    }
+
+    #[test]
+    fn test_uleb128_decode_rejects_non_canonical() {
+        // 0 and 1 padded with a redundant zero continuation group.
+        assert_eq!(uleb128_decode(&[0x80, 0x00]), None);
+        assert_eq!(uleb128_decode(&[0x81, 0x00]), None);
+        // 64 encoded in two bytes instead of one.
+        assert_eq!(uleb128_decode(&[0xC0, 0x00]), None);
+        // Canonical encodings still decode.
+        assert_eq!(uleb128_decode(&[0x00]), Some((0, 1)));
+        assert_eq!(uleb128_decode(&[0xB0, 0x3D]), Some((7856, 2)));
+    }
+
+    #[test]
+    fn test_uleb128_decode_u32_bounds() {
+        assert_eq!(
+            uleb128_decode(&[0xFF, 0xFF, 0xFF, 0xFF, 0x0F]),
+            Some((u32::MAX as usize, 5))
+        );
+        // u32::MAX + 1 and 6-byte encodings are rejected like BCS does.
+        assert_eq!(uleb128_decode(&[0x80, 0x80, 0x80, 0x80, 0x10]), None);
+        assert_eq!(uleb128_decode(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x01]), None);
+    }
+
+    #[test]
+    fn test_any_public_key_from_bcs_rejects_non_canonical_length() {
+        // ULEB128(32) padded to two bytes: 0xA0 0x00.
+        let mut bytes = vec![0, 0xA0, 0x00];
+        bytes.extend([7u8; 32]);
+        assert!(AnyPublicKey::from_bcs_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn test_multi_key_signature_from_bytes_rejects_non_canonical_sig_length() {
+        // ULEB128(64) as 0xC0 0x00 instead of 0x40.
+        let mut bytes = vec![1, 0, 0xC0, 0x00];
+        bytes.extend(std::iter::repeat_n(0u8, 64));
+        bytes.extend([4, 0x80, 0, 0, 0]);
+        let err = MultiKeySignature::from_bytes(&bytes).unwrap_err();
+        assert!(err.to_string().contains("invalid ULEB128"), "{err}");
+    }
+
+    #[test]
+    fn test_multi_key_signature_from_bytes_rejects_non_canonical_count() {
+        // num_sigs = 1 encoded as 0x81 0x00.
+        let mut bytes = vec![0x81, 0x00];
+        bytes.extend_from_slice(&one_ed25519_sig_body()[1..]);
+        bytes.extend([4, 0x80, 0, 0, 0]);
+        let err = MultiKeySignature::from_bytes(&bytes).unwrap_err();
+        assert!(err.to_string().contains("invalid ULEB128"), "{err}");
+    }
+
+    #[test]
+    fn test_multi_key_signature_from_bytes_rejects_bytes_between_sigs_and_bitvec() {
+        let mut bytes = one_ed25519_sig_body();
+        bytes.push(0xAA); // stray byte the old end-anchored parser ignored
+        bytes.extend([4, 0x80, 0, 0, 0]);
+        assert!(MultiKeySignature::from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn test_multi_key_signature_from_bytes_rejects_trailing_bytes() {
+        let mut bytes = one_ed25519_sig_body();
+        bytes.extend([4, 0x80, 0, 0, 0]);
+        assert!(MultiKeySignature::from_bytes(&bytes).is_ok());
+        bytes.push(0);
+        let err = MultiKeySignature::from_bytes(&bytes).unwrap_err();
+        assert!(err.to_string().contains("trailing"), "{err}");
+    }
+
+    #[test]
+    fn test_multi_key_signature_accepts_chain_sized_bitvec_and_roundtrips() {
+        // aptos-core builds the BitVec with `BitVec::with_num_bits(num_keys)`,
+        // i.e. ceil(num_keys / 8) bytes -- a single byte for <= 8 keys.
+        let mut bytes = one_ed25519_sig_body();
+        bytes.extend([1, 0x80]);
+        let sig = MultiKeySignature::from_bytes(&bytes).unwrap();
+        assert!(sig.has_signature(0));
+        assert_eq!(sig.bitmap(), &[0x80, 0, 0, 0]);
+        assert_eq!(sig.to_bytes(), bytes, "must re-serialize byte-for-byte");
+
+        // Signatures built by the SDK keep the 4-byte BitVec.
+        let built = MultiKeySignature::new(sig.signatures().to_vec()).unwrap();
+        assert_eq!(&built.to_bytes()[bytes.len() - 2..], &[4, 0x80, 0, 0, 0]);
+    }
+
+    #[test]
+    fn test_multi_key_signature_rejects_empty_bitvec() {
+        let mut bytes = one_ed25519_sig_body();
+        bytes.push(0);
+        let err = MultiKeySignature::from_bytes(&bytes).unwrap_err();
+        assert!(err.to_string().contains("BitVec length prefix"), "{err}");
+    }
+
+    #[test]
+    fn test_multi_key_signature_rejects_wrong_length_slh_signature() {
+        // AnySignature::SlhDsa_Sha2_128s (4) with a 64-byte payload.
+        let mut bytes = vec![1, 4, 0x40];
+        bytes.extend(std::iter::repeat_n(0u8, 64));
+        bytes.extend([4, 0x80, 0, 0, 0]);
+        let err = MultiKeySignature::from_bytes(&bytes).unwrap_err();
+        assert!(err.to_string().contains("SLH-DSA-SHA2-128s"), "{err}");
+    }
+
+    #[test]
+    fn test_multi_key_public_key_from_bytes_rejects_trailing_bytes() {
+        let pk = MultiKeyPublicKey::new(
+            vec![AnyPublicKey::new(
+                AnyPublicKeyVariant::Ed25519,
+                vec![1u8; 32],
+            )],
+            1,
+        )
+        .unwrap();
+        let mut bytes = pk.to_bytes();
+        assert!(MultiKeyPublicKey::from_bytes(&bytes).is_ok());
+        bytes.push(0);
+        let err = MultiKeyPublicKey::from_bytes(&bytes).unwrap_err();
+        assert!(err.to_string().contains("trailing"), "{err}");
+    }
+
+    #[test]
+    fn test_multi_key_rejects_wrong_length_slh_public_key() {
+        for len in [31usize, 33] {
+            let keys = vec![
+                AnyPublicKey::new(AnyPublicKeyVariant::Ed25519, vec![1u8; 32]),
+                AnyPublicKey::new(AnyPublicKeyVariant::SlhDsaSha2_128s, vec![2u8; len]),
+            ];
+            let err = MultiKeyPublicKey::new(keys, 1).unwrap_err();
+            assert!(err.to_string().contains("SLH-DSA-SHA2-128s"), "{err}");
+
+            // Same via the wire parser: [n=1][variant 5][ULEB128(len)][len bytes][t=1].
+            let mut bytes = vec![1, 5, u8::try_from(len).unwrap()];
+            bytes.extend(std::iter::repeat_n(2u8, len));
+            bytes.push(1);
+            assert!(MultiKeyPublicKey::from_bytes(&bytes).is_err());
+        }
+        // The correct length is accepted.
+        let ok = vec![AnyPublicKey::new(
+            AnyPublicKeyVariant::SlhDsaSha2_128s,
+            vec![2u8; 32],
+        )];
+        assert!(MultiKeyPublicKey::new(ok, 1).is_ok());
+    }
+
+    #[test]
+    fn test_cross_variant_signature_rejected_for_slh_key() {
+        // An Ed25519 AnySignature presented for an SLH-DSA public key (and
+        // vice versa) must fail on the variant check, before any crypto.
+        let slh_pk = AnyPublicKey::new(AnyPublicKeyVariant::SlhDsaSha2_128s, vec![2u8; 32]);
+        let ed_sig = AnySignature::new(AnySignatureVariant::Ed25519, vec![0u8; 64]);
+        let err = slh_pk.verify(b"msg", &ed_sig).unwrap_err();
+        assert!(err.to_string().contains("doesn't match"), "{err}");
+
+        let ed_pk = AnyPublicKey::new(AnyPublicKeyVariant::Ed25519, vec![1u8; 32]);
+        let slh_sig = AnySignature::new(AnySignatureVariant::SlhDsaSha2_128s, vec![0u8; 7856]);
+        let err = ed_pk.verify(b"msg", &slh_sig).unwrap_err();
+        assert!(err.to_string().contains("doesn't match"), "{err}");
+
+        // Same through a MultiKey: SLH key at index 0, Ed25519 signature for it.
+        let multi_pk = MultiKeyPublicKey::new(vec![slh_pk], 1).unwrap();
+        let multi_sig = MultiKeySignature::new(vec![(0, ed_sig)]).unwrap();
+        assert!(multi_pk.verify(b"msg", &multi_sig).is_err());
     }
 }
