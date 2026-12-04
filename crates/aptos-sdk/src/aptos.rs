@@ -2186,6 +2186,10 @@ mod tests {
     const TEST_TXN_HASH: &str =
         "0x0000000000000000000000000000000000000000000000000000000000000001";
 
+    // Only the account-signing tests (Ed25519 / SLH-DSA) exercise the full
+    // build flow; gate the helpers identically so no feature set sees them
+    // as dead code.
+    #[cfg(any(feature = "ed25519", feature = "slh-dsa-sha2-128s"))]
     async fn mount_seq_number(server: &MockServer, seq: u64) {
         Mock::given(method("GET"))
             .and(path_regex(r"^/v1/accounts/0x[0-9a-f]+$"))
@@ -2197,6 +2201,7 @@ mod tests {
             .await;
     }
 
+    #[cfg(any(feature = "ed25519", feature = "slh-dsa-sha2-128s"))]
     async fn mount_gas_price(server: &MockServer) {
         Mock::given(method("GET"))
             .and(path("/v1/estimate_gas_price"))
@@ -2272,6 +2277,7 @@ mod tests {
 
     /// Mounts every endpoint required for `build_transaction` on a custom
     /// (chain-id 0) network: sequence number, gas price, and ledger info.
+    #[cfg(any(feature = "ed25519", feature = "slh-dsa-sha2-128s"))]
     async fn mount_build_flow(server: &MockServer, seq: u64, chain_id: u8) {
         mount_seq_number(server, seq).await;
         mount_gas_price(server).await;
