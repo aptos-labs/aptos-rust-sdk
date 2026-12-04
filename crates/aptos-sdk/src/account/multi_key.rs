@@ -9,8 +9,53 @@ use crate::crypto::{
     MultiKeySignature,
 };
 use crate::error::{AptosError, AptosResult};
+use crate::transaction::MAX_TRANSACTION_SIZE_IN_BYTES;
 use crate::types::AccountAddress;
 use std::fmt;
+
+/// BCS size of one `AnySignature::SlhDsa_Sha2_128s`:
+/// variant (1) + `ULEB128(7856)` (2) + 7,856 signature bytes.
+const SLH_DSA_ANY_SIGNATURE_BCS_LEN: usize = 1 + 2 + 7856;
+
+/// Lower bound on the BCS size of any `RawTransaction`, ignoring the payload
+/// body: sender (32) + sequence number (8) + payload variant tag (1) +
+/// max gas (8) + gas unit price (8) + expiration (8) + chain id (1).
+const MIN_RAW_TRANSACTION_LEN: usize = 32 + 8 + 1 + 8 + 8 + 8 + 1;
+
+/// `TransactionAuthenticator::SingleSender` tag + `AccountAuthenticator::MultiKey` tag.
+const MULTI_KEY_AUTHENTICATOR_TAGS_LEN: usize = 2;
+
+/// `MultiKeySignature` framing: `ULEB128(num_sigs)` (1 byte for <= 32) +
+/// `BitVec` (`ULEB128(4)` + 4 bitmap bytes).
+const MULTI_KEY_SIGNATURE_FRAMING_LEN: usize = 1 + 1 + 4;
+
+/// Lower bound on the size of a signed transaction from this account given
+/// the multi-key public key length and the multi-key signature length.
+fn min_signed_transaction_len(public_key_len: usize, signature_len: usize) -> usize {
+    MIN_RAW_TRANSACTION_LEN + MULTI_KEY_AUTHENTICATOR_TAGS_LEN + public_key_len + signature_len
+}
+
+/// Rejects a signing set whose SLH-DSA signatures alone already push every
+/// possible signed transaction past [`MAX_TRANSACTION_SIZE_IN_BYTES`].
+///
+/// Each SLH-DSA-SHA2-128s signature is ~7.9 KB, so at most 8 fit in the
+/// 64 KiB limit; a transaction carrying more is rejected on-chain with
+/// `EXCEEDED_MAX_TRANSACTION_SIZE` only after the (slow) signing work.
+fn ensure_slh_signatures_fit(public_key_len: usize, num_slh_signatures: usize) -> AptosResult<()> {
+    let lower_bound = min_signed_transaction_len(
+        public_key_len,
+        MULTI_KEY_SIGNATURE_FRAMING_LEN + num_slh_signatures * SLH_DSA_ANY_SIGNATURE_BCS_LEN,
+    );
+    if lower_bound > MAX_TRANSACTION_SIZE_IN_BYTES {
+        return Err(AptosError::Transaction(format!(
+            "multi-key signature would need {num_slh_signatures} SLH-DSA-SHA2-128s signatures \
+             ({SLH_DSA_ANY_SIGNATURE_BCS_LEN} bytes each); any signed transaction would be at \
+             least {lower_bound} bytes, exceeding the {MAX_TRANSACTION_SIZE_IN_BYTES}-byte \
+             maximum transaction size"
+        )));
+    }
+    Ok(())
+}
 
 /// A private key that can be any supported signature scheme.
 pub enum AnyPrivateKey {
@@ -177,6 +222,8 @@ impl MultiKeyAccount {
     /// - No private keys are provided
     /// - The threshold exceeds the number of keys
     /// - The multi-key public key creation fails (e.g., too many keys, invalid threshold)
+    /// - Every threshold-sized signing set needs more SLH-DSA-SHA2-128s
+    ///   signatures than fit in [`MAX_TRANSACTION_SIZE_IN_BYTES`] (at most 8)
     pub fn new(private_keys: Vec<AnyPrivateKey>, threshold: u8) -> AptosResult<Self> {
         if private_keys.is_empty() {
             return Err(AptosError::InvalidPrivateKey(
@@ -193,6 +240,7 @@ impl MultiKeyAccount {
 
         let public_keys: Vec<_> = private_keys.iter().map(AnyPrivateKey::public_key).collect();
         let multi_public_key = MultiKeyPublicKey::new(public_keys, threshold)?;
+        Self::ensure_can_fit_max_transaction_size(&multi_public_key)?;
         let address = multi_public_key.to_address();
 
         // Index the private keys (safe: validated by MultiKeyPublicKey::new above)
@@ -226,12 +274,15 @@ impl MultiKeyAccount {
     /// - The multi-key public key creation fails
     /// - A private key index is out of bounds
     /// - A private key doesn't match the public key at its index (wrong type or bytes)
+    /// - Every threshold-sized signing set needs more SLH-DSA-SHA2-128s
+    ///   signatures than fit in [`MAX_TRANSACTION_SIZE_IN_BYTES`] (at most 8)
     pub fn from_keys(
         public_keys: Vec<AnyPublicKey>,
         private_keys: Vec<(u8, AnyPrivateKey)>,
         threshold: u8,
     ) -> AptosResult<Self> {
         let multi_public_key = MultiKeyPublicKey::new(public_keys, threshold)?;
+        Self::ensure_can_fit_max_transaction_size(&multi_public_key)?;
 
         // Validate private key indices and types
         for (index, key) in &private_keys {
@@ -267,6 +318,10 @@ impl MultiKeyAccount {
 
     /// Creates a view-only multi-key account (no signing capability).
     ///
+    /// Unlike [`Self::new`] / [`Self::from_keys`], this does not reject key
+    /// sets whose required SLH-DSA signatures cannot fit in a transaction, so
+    /// such accounts can still be inspected (e.g. to derive their address).
+    ///
     /// # Errors
     ///
     /// Returns an error if the multi-key public key creation fails (e.g., no keys provided, too many keys, invalid threshold).
@@ -279,6 +334,54 @@ impl MultiKeyAccount {
             public_key: multi_public_key,
             address,
         })
+    }
+
+    /// Fails if *every* threshold-sized signing set needs so many
+    /// SLH-DSA-SHA2-128s signatures that no signed transaction could fit in
+    /// [`MAX_TRANSACTION_SIZE_IN_BYTES`] (more than 8 SLH signatures), i.e.
+    /// the account could never submit a transaction.
+    fn ensure_can_fit_max_transaction_size(public_key: &MultiKeyPublicKey) -> AptosResult<()> {
+        let num_slh_keys = public_key
+            .public_keys()
+            .iter()
+            .filter(|pk| pk.variant == AnyPublicKeyVariant::SlhDsaSha2_128s)
+            .count();
+        let num_other_keys = public_key.num_keys() - num_slh_keys;
+        // Best case: the signers pick every non-SLH key first.
+        let min_slh_signatures = (public_key.threshold() as usize).saturating_sub(num_other_keys);
+        ensure_slh_signatures_fit(public_key.to_bytes().len(), min_slh_signatures).map_err(|e| {
+            AptosError::InvalidPublicKey(format!(
+                "{}-of-{} multi-key account cannot sign any transaction: {e}",
+                public_key.threshold(),
+                public_key.num_keys()
+            ))
+        })
+    }
+
+    /// Checks a signing set before (slow) signing and the produced signature
+    /// after, against [`MAX_TRANSACTION_SIZE_IN_BYTES`].
+    fn ensure_signing_set_fits<'a>(
+        &self,
+        keys: impl Iterator<Item = &'a AnyPrivateKey>,
+    ) -> AptosResult<()> {
+        let num_slh = keys
+            .filter(|k| k.variant() == AnyPublicKeyVariant::SlhDsaSha2_128s)
+            .count();
+        ensure_slh_signatures_fit(self.public_key.to_bytes().len(), num_slh)
+    }
+
+    fn ensure_signature_fits(&self, signature: &MultiKeySignature) -> AptosResult<()> {
+        let lower_bound = min_signed_transaction_len(
+            self.public_key.to_bytes().len(),
+            signature.to_bytes().len(),
+        );
+        if lower_bound > MAX_TRANSACTION_SIZE_IN_BYTES {
+            return Err(AptosError::Transaction(format!(
+                "multi-key signature makes any signed transaction at least {lower_bound} bytes, \
+                 exceeding the {MAX_TRANSACTION_SIZE_IN_BYTES}-byte maximum transaction size"
+            )));
+        }
+        Ok(())
     }
 
     /// Returns the account address.
@@ -331,7 +434,10 @@ impl MultiKeyAccount {
     ///
     /// # Errors
     ///
-    /// Returns an error if we don't have enough private keys to meet the threshold.
+    /// Returns an error if we don't have enough private keys to meet the threshold,
+    /// or if the resulting signature (e.g. more than 8 SLH-DSA-SHA2-128s
+    /// signatures) would make any signed transaction exceed
+    /// [`MAX_TRANSACTION_SIZE_IN_BYTES`]. The size check runs before signing.
     pub fn sign_message(&self, message: &[u8]) -> AptosResult<MultiKeySignature> {
         let threshold = self.threshold() as usize;
         if self.private_keys.len() < threshold {
@@ -341,13 +447,18 @@ impl MultiKeyAccount {
             });
         }
 
+        let signing_keys = &self.private_keys[..threshold];
+        self.ensure_signing_set_fits(signing_keys.iter().map(|(_, key)| key))?;
+
         // Sign with the first `threshold` keys
-        let signatures: Vec<_> = self.private_keys[..threshold]
+        let signatures: Vec<_> = signing_keys
             .iter()
             .map(|(index, key)| (*index, key.sign(message)))
             .collect();
 
-        MultiKeySignature::new(signatures)
+        let signature = MultiKeySignature::new(signatures)?;
+        self.ensure_signature_fits(&signature)?;
+        Ok(signature)
     }
 
     /// Signs a message using specific key indices.
@@ -357,6 +468,9 @@ impl MultiKeyAccount {
     /// This function will return an error if:
     /// - Not enough indices are provided to meet the threshold
     /// - We don't own a private key at one of the specified indices
+    /// - The resulting signature (e.g. more than 8 SLH-DSA-SHA2-128s
+    ///   signatures) would make any signed transaction exceed
+    ///   [`MAX_TRANSACTION_SIZE_IN_BYTES`]; checked before signing
     pub fn sign_with_indices(
         &self,
         message: &[u8],
@@ -369,8 +483,7 @@ impl MultiKeyAccount {
             });
         }
 
-        let mut signatures = Vec::with_capacity(indices.len());
-
+        let mut signing_keys = Vec::with_capacity(indices.len());
         for &index in indices {
             let key = self
                 .private_keys
@@ -381,11 +494,18 @@ impl MultiKeyAccount {
                         "don't have private key at index {index}"
                     ))
                 })?;
-
-            signatures.push((index, key.1.sign(message)));
+            signing_keys.push((index, &key.1));
         }
+        self.ensure_signing_set_fits(signing_keys.iter().map(|(_, key)| *key))?;
 
-        MultiKeySignature::new(signatures)
+        let signatures: Vec<_> = signing_keys
+            .into_iter()
+            .map(|(index, key)| (index, key.sign(message)))
+            .collect();
+
+        let signature = MultiKeySignature::new(signatures)?;
+        self.ensure_signature_fits(&signature)?;
+        Ok(signature)
     }
 
     /// Verifies a signature against a message.
@@ -872,5 +992,107 @@ mod tests {
         let account = MultiKeyAccount::new(keys, 2).unwrap();
         let debug = format!("{account:?}");
         assert!(debug.contains("MultiKeyAccount"));
+    }
+
+    // ---- Max transaction size guard (SLH-DSA signatures are ~7.9 KB) ----
+
+    fn slh_pk(seed: u8) -> AnyPublicKey {
+        AnyPublicKey::new(AnyPublicKeyVariant::SlhDsaSha2_128s, vec![seed; 32])
+    }
+
+    #[test]
+    fn test_from_keys_rejects_more_than_eight_required_slh_signatures() {
+        let pks: Vec<_> = (0..9).map(slh_pk).collect();
+        let err = MultiKeyAccount::from_keys(pks, vec![], 9).unwrap_err();
+        assert!(
+            err.to_string().contains("maximum transaction size"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_from_keys_allows_eight_slh_signatures() {
+        let pks: Vec<_> = (0..8).map(slh_pk).collect();
+        assert!(MultiKeyAccount::from_keys(pks, vec![], 8).is_ok());
+    }
+
+    #[test]
+    fn test_from_keys_allows_slh_heavy_set_if_some_signing_set_fits() {
+        // 9-of-10 with one non-SLH key: signing with it + 8 SLH keys fits.
+        let mut pks: Vec<_> = (0..9).map(slh_pk).collect();
+        pks.push(AnyPublicKey::new(
+            AnyPublicKeyVariant::Ed25519,
+            vec![1u8; 32],
+        ));
+        assert!(MultiKeyAccount::from_keys(pks, vec![], 9).is_ok());
+    }
+
+    #[test]
+    fn test_view_only_does_not_apply_size_guard() {
+        let pks: Vec<_> = (0..9).map(slh_pk).collect();
+        assert!(MultiKeyAccount::view_only(pks, 9).is_ok());
+    }
+
+    #[test]
+    #[cfg(feature = "slh-dsa-sha2-128s")]
+    fn test_new_rejects_nine_slh_keys_threshold_nine() {
+        // Cloning the shared fixture key avoids nine slow keygens.
+        let key = crate::crypto::slh_dsa_sha2_128s::test_support::fixture()
+            .private_key
+            .clone();
+        let keys: Vec<_> = (0..9)
+            .map(|_| AnyPrivateKey::slh_dsa_sha2_128s(key.clone()))
+            .collect();
+        let err = MultiKeyAccount::new(keys, 9).unwrap_err();
+        assert!(
+            err.to_string().contains("maximum transaction size"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "slh-dsa-sha2-128s")]
+    fn test_signing_nine_slh_keys_fails_before_signing() {
+        let f = crate::crypto::slh_dsa_sha2_128s::test_support::fixture();
+        // 9 SLH keys (owned) + 1 non-SLH key (not owned), threshold 9: the
+        // account is constructible (a signing set with the Ed25519 key fits),
+        // but signing with the 9 owned SLH keys cannot fit and must fail fast
+        // -- these calls would take many seconds if they signed first.
+        let mut pks: Vec<_> = (0..9)
+            .map(|_| AnyPublicKey::slh_dsa_sha2_128s(&f.public_key))
+            .collect();
+        pks.push(AnyPublicKey::new(
+            AnyPublicKeyVariant::Ed25519,
+            vec![1u8; 32],
+        ));
+        let privs: Vec<_> = (0u8..9)
+            .map(|i| (i, AnyPrivateKey::slh_dsa_sha2_128s(f.private_key.clone())))
+            .collect();
+        let account = MultiKeyAccount::from_keys(pks, privs, 9).unwrap();
+
+        let started = std::time::Instant::now();
+        let err = account.sign_message(b"msg").unwrap_err();
+        assert!(matches!(err, AptosError::Transaction(_)), "{err}");
+        assert!(
+            err.to_string().contains("maximum transaction size"),
+            "{err}"
+        );
+        let err = account
+            .sign_with_indices(b"msg", &[0, 1, 2, 3, 4, 5, 6, 7, 8])
+            .unwrap_err();
+        assert!(matches!(err, AptosError::Transaction(_)), "{err}");
+        let err = Account::sign(&account, b"msg").unwrap_err();
+        assert!(matches!(err, AptosError::Transaction(_)), "{err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "size guard must run before SLH signing"
+        );
+    }
+
+    #[test]
+    fn test_slh_size_constants_match_limit() {
+        // 8 SLH signatures (plus framing) fit, 9 do not.
+        assert!(ensure_slh_signatures_fit(1 + 9 * 34 + 1, 8).is_ok());
+        assert!(ensure_slh_signatures_fit(1 + 9 * 34 + 1, 9).is_err());
     }
 }
