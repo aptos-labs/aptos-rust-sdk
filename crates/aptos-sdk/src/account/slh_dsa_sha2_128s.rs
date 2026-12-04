@@ -8,8 +8,6 @@
 //! gated behind Aptos feature flag 107 in `aptos-core`, so transactions from
 //! this account only verify on networks where that feature is enabled.
 
-#[cfg(feature = "mnemonic")]
-use crate::account::Mnemonic;
 use crate::account::account::{Account, AuthenticationKey};
 use crate::crypto::{
     SINGLE_KEY_SCHEME, SlhDsaSha2128sPrivateKey, SlhDsaSha2128sPublicKey, derive_authentication_key,
@@ -72,24 +70,6 @@ impl SlhDsaSha2128sAccount {
     /// are not 48 bytes.
     pub fn from_private_key_hex(hex_str: &str) -> AptosResult<Self> {
         let private_key = SlhDsaSha2128sPrivateKey::from_hex(hex_str)?;
-        Ok(Self::from_private_key(private_key))
-    }
-
-    /// Creates an account from a BIP-39 mnemonic phrase.
-    ///
-    /// Uses the standard Aptos hardened derivation path
-    /// `m/44'/637'/0'/0'/index'` with the SLIP-0010-style
-    /// `"SLH-DSA-SHA2-128s seed"` master-key string, matching the TypeScript
-    /// SDK's `SlhDsaSha2128sPrivateKey.fromDerivationPath`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the mnemonic phrase is invalid or if key
-    /// derivation fails.
-    #[cfg(feature = "mnemonic")]
-    pub fn from_mnemonic(mnemonic: &str, index: u32) -> AptosResult<Self> {
-        let mnemonic = Mnemonic::from_phrase(mnemonic)?;
-        let private_key = mnemonic.derive_slh_dsa_sha2_128s_key(index)?;
         Ok(Self::from_private_key(private_key))
     }
 
@@ -257,16 +237,5 @@ mod tests {
     fn test_debug_output() {
         let account = account();
         assert!(format!("{account:?}").contains("SlhDsaSha2128sAccount"));
-    }
-
-    #[test]
-    #[cfg(feature = "mnemonic")]
-    fn test_from_mnemonic() {
-        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let account = SlhDsaSha2128sAccount::from_mnemonic(mnemonic, 0).unwrap();
-        let account2 = SlhDsaSha2128sAccount::from_mnemonic(mnemonic, 0).unwrap();
-        assert_eq!(account.address(), account2.address());
-        let account3 = SlhDsaSha2128sAccount::from_mnemonic(mnemonic, 1).unwrap();
-        assert_ne!(account.address(), account3.address());
     }
 }

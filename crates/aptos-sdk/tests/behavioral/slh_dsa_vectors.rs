@@ -20,8 +20,6 @@ struct Fixture {
     any_signature_variant: u8,
     single_key_scheme: u8,
     seed_vector: SeedVector,
-    #[cfg(feature = "mnemonic")]
-    mnemonic_vector: MnemonicVector,
     signature_vector: SignatureVector,
 }
 
@@ -29,18 +27,6 @@ struct Fixture {
 struct SeedVector {
     seed_hex: String,
     aip80_private_key: String,
-    public_key_hex: String,
-    bcs_any_public_key_hex: String,
-    auth_key_hex: String,
-    address: String,
-}
-
-#[cfg(feature = "mnemonic")]
-#[derive(Deserialize)]
-struct MnemonicVector {
-    mnemonic: String,
-    path: String,
-    seed_hex: String,
     public_key_hex: String,
     bcs_any_public_key_hex: String,
     auth_key_hex: String,
@@ -102,37 +88,6 @@ fn test_slh_dsa_shared_fixture_metadata_and_seed_vector() {
     assert_eq!(public_key.to_address().to_string(), v.address);
 
     let account = SlhDsaSha2128sAccount::from_private_key(private_key);
-    assert_eq!(account.address().to_string(), v.address);
-}
-
-#[cfg(feature = "mnemonic")]
-#[test]
-fn test_slh_dsa_shared_fixture_mnemonic_vector() {
-    use aptos_sdk::account::{DerivationPath, Mnemonic};
-
-    let fixture = load_fixture();
-    let v = &fixture.mnemonic_vector;
-
-    let mnemonic = Mnemonic::from_phrase(&v.mnemonic).unwrap();
-    let path = DerivationPath::from_str(&v.path).unwrap();
-    let private_key = mnemonic
-        .derive_slh_dsa_sha2_128s_key_at_path(&path)
-        .unwrap();
-    assert_eq!(const_hex::encode(private_key.to_bytes()), v.seed_hex);
-
-    let public_key = private_key.public_key();
-    assert_eq!(const_hex::encode(public_key.to_bytes()), v.public_key_hex);
-    assert_eq!(
-        const_hex::encode(public_key.to_bcs_bytes()),
-        v.bcs_any_public_key_hex
-    );
-    assert_eq!(
-        const_hex::encode(public_key.to_authentication_key()),
-        v.auth_key_hex
-    );
-    assert_eq!(public_key.to_address().to_string(), v.address);
-
-    let account = SlhDsaSha2128sAccount::from_mnemonic(&v.mnemonic, 0).unwrap();
     assert_eq!(account.address().to_string(), v.address);
 }
 

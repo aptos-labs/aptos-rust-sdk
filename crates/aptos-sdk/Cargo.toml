@@ -44,7 +44,7 @@ bls = ["dep:blst"]
 # loaded only from the SLH entry point: SLH signatures are 7,856 bytes and the
 # implementation is comparatively heavy, so callers who do not use the scheme
 # should not pay for it.
-slh-dsa-sha2-128s = ["dep:slh-dsa", "dep:hmac"]
+slh-dsa-sha2-128s = ["dep:slh-dsa"]
 
 # BIP-39 mnemonic phrase support
 mnemonic = ["dep:bip39", "dep:hmac"]
