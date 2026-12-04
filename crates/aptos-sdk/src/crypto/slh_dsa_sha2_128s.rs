@@ -8,8 +8,10 @@
 //! This mirrors the TypeScript SDK's `SlhDsaSha2128s*` types
 //! (`aptos-ts-sdk` PR #802), which use `@noble/post-quantum`; here the
 //! underlying implementation is the RustCrypto `slh-dsa` crate -- the same
-//! crate (and pinned version) `aptos-crypto` uses on-chain -- so signatures
-//! produced here verify on-chain and vice versa.
+//! crate `aptos-crypto` uses on-chain (this SDK pins the stable `0.2.0`
+//! release, whose FIPS 205 code is identical to the `0.2.0-rc.4` that
+//! `aptos-crypto` pins) -- so signatures produced here verify on-chain and
+//! vice versa.
 //!
 //! On-chain variant indices (see `aptos-core`'s
 //! `types/src/transaction/authenticator.rs`): `AnyPublicKey::SlhDsa_Sha2_128s`

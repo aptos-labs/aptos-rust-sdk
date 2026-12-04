@@ -103,10 +103,12 @@ p256 = { version = "0.14", features = ["ecdsa", "sha256", "std"], optional = tru
 blst = { version = "0.3.17", optional = true }
 # Same RustCrypto crate aptos-core's `aptos-crypto` uses for SLH-DSA-SHA2-128s,
 # so signatures produced here verify against the on-chain implementation.
-# aptos-core pins `=0.2.0-rc.4`, but that release no longer compiles against
-# the stable `pkcs8` 0.11 it now resolves to; rc.5 is the same FIPS 205
-# implementation with the upstream pkcs8 fix.
-slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"], optional = true }
+# aptos-core pins `=0.2.0-rc.4` (which no longer compiles against the stable
+# `pkcs8` 0.11 under fresh resolution). The stable 0.2.0 release has the same
+# FIPS 205 algorithm code as rc.4/rc.5 (only dependency bumps, a pkcs8
+# error-type fix and new `Hash` impls), so signatures are byte-identical;
+# pinned by `tests/fixtures/slh_dsa_sha2_128s_vectors.json`.
+slh-dsa = { version = "=0.2.0", features = ["zeroize"], optional = true }
 
 # (indexer feature uses raw GraphQL queries via reqwest, no extra dep needed)
 

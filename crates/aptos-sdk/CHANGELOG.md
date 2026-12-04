@@ -23,6 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `AnyPublicKey` enum.
 
 ### Changed
+- `slh-dsa` dependency (behind the `slh-dsa-sha2-128s` feature) bumped from
+  `=0.2.0-rc.5` to the stable `=0.2.0` release. The FIPS 205 algorithm code
+  is unchanged between the two (upstream only moved to stable `signature` 3 /
+  `shake` 0.1 / `digest` 0.11 and added `Hash` impls), so keys, addresses and
+  deterministic signatures are byte-identical; the shared cross-SDK vector
+  file still passes unchanged. The upstream crate's MSRV is now 1.87 (below
+  this crate's 1.95).
 - **Breaking (requires minor release `0.9.0`)**: `AnySignature.variant` is
   now typed as the new `AnySignatureVariant` enum instead of
   `AnyPublicKeyVariant`, and both `AnyPublicKeyVariant` and
