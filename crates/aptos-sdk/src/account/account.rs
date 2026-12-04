@@ -141,6 +141,17 @@ pub trait Account: Send + Sync {
 /// [`WebAuthnAccount`](super::WebAuthnAccount). The
 /// [`SlhDsaSha2128s`](AnyAccount::SlhDsaSha2128s) variant is present only
 /// with the `slh-dsa-sha2-128s` feature.
+// `Ed25519Account` (~448 bytes, dominated by `ed25519_dalek::SigningKey`'s
+// cached expanded key) is roughly the same size as `Secp256k1Account`, so the
+// enum is balanced in the default and `full` builds. Only when `ed25519` is
+// enabled without `secp256k1` does the size gap trip `large_enum_variant`.
+// Boxing the variant would change the public `AnyAccount::Ed25519(..)`
+// constructor/pattern for the most common account type to fix a lint that
+// fires only under a non-default feature set, so allow it narrowly instead.
+#[cfg_attr(
+    all(feature = "ed25519", not(feature = "secp256k1")),
+    allow(clippy::large_enum_variant)
+)]
 #[derive(Debug)]
 pub enum AnyAccount {
     /// An Ed25519 account.
