@@ -28,8 +28,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SlhDsaSha2128sSignature::to_aip80()` / `from_aip80()` with the
   `slh-dsa-sha2-128s-sig-` prefix `aptos-crypto` defines for SLH-DSA
   signatures.
+- `transaction::MAX_TRANSACTION_SIZE_IN_BYTES` (64 KiB, mirroring
+  aptos-core's `max_transaction_size_in_bytes`).
 
 ### Changed
+- `MultiKeyAccount` now enforces the 64 KiB maximum transaction size for
+  SLH-DSA-SHA2-128s signatures, which are ~7.9 KB each so at most 8 fit.
+  `MultiKeyAccount::new` / `from_keys` return `InvalidPublicKey` when every
+  threshold-sized signing set would need more than 8 SLH signatures.
+  `sign_message` / `sign_with_indices` (and so `Account::sign` and
+  `sign_transaction`) return `AptosError::Transaction` when the chosen
+  signing set's signature is too large, and they check this *before*
+  running the slow SLH signing. Previously such transactions were signed
+  and then rejected on submission with `EXCEEDED_MAX_TRANSACTION_SIZE`.
+  `MultiKeyAccount::view_only` is not restricted.
 - `slh-dsa` dependency (behind the `slh-dsa-sha2-128s` feature) bumped from
   `=0.2.0-rc.5` to the stable `=0.2.0` release. The FIPS 205 algorithm code
   is unchanged between the two (upstream only moved to stable `signature` 3 /

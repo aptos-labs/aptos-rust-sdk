@@ -95,8 +95,8 @@ pub use batch::{
     SignedTransactionBatch, TransactionBatchBuilder,
 };
 pub use builder::{
-    TransactionBuilder, build_simulation_signed_fee_payer, build_simulation_signed_multi_agent,
-    sign_transaction,
+    MAX_TRANSACTION_SIZE_IN_BYTES, TransactionBuilder, build_simulation_signed_fee_payer,
+    build_simulation_signed_multi_agent, sign_transaction,
 };
 pub use input::{
     CollectionConfig, InputEntryFunctionData, InputEntryFunctionDataBuilder, IntoMoveArg, MoveI128,

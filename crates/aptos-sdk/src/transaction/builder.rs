@@ -17,6 +17,16 @@ pub const DEFAULT_MAX_GAS_AMOUNT: u64 = 2_000_000;
 pub const DEFAULT_GAS_UNIT_PRICE: u64 = 100;
 /// Default transaction expiration time in seconds.
 pub const DEFAULT_EXPIRATION_SECONDS: u64 = 600; // 10 minutes
+/// Maximum size in bytes of a (non-governance) signed transaction accepted
+/// on-chain.
+///
+/// Mirrors `aptos-core`'s gas-schedule parameter
+/// `max_transaction_size_in_bytes = 64 * 1024`. With the
+/// `UseFullTransactionSizeForGasCheck` timed feature the limit covers the
+/// whole `SignedTransaction` (raw transaction **plus** authenticator), so
+/// large signatures such as SLH-DSA-SHA2-128s (7,856 bytes each) count
+/// against it.
+pub const MAX_TRANSACTION_SIZE_IN_BYTES: usize = 64 * 1024;
 
 /// A builder for constructing transactions.
 ///
