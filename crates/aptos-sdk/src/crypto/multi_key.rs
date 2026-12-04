@@ -2215,4 +2215,27 @@ mod tests {
         let multi_sig = MultiKeySignature::new(vec![(0, ed_sig)]).unwrap();
         assert!(multi_pk.verify(b"msg", &multi_sig).is_err());
     }
+
+    #[test]
+    fn test_multi_key_signature_from_bytes_rejects_wrong_length_slh_signature() {
+        // [num_sigs=1][SLH variant=4][ULEB128(64)][64 bytes][BitVec].
+        let mut bytes = vec![1, 4, 0x40];
+        bytes.extend(std::iter::repeat_n(0u8, 64));
+        bytes.extend([1, 0x80]);
+        let err = MultiKeySignature::from_bytes(&bytes).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("SLH-DSA-SHA2-128s signature must be 7856 bytes"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_multi_key_signature_from_bytes_rejects_truncated_bitvec() {
+        // BitVec claims 4 bytes but only 2 follow.
+        let mut bytes = one_ed25519_sig_body();
+        bytes.extend([4, 0x80, 0]);
+        let err = MultiKeySignature::from_bytes(&bytes).unwrap_err();
+        assert!(err.to_string().contains("too short for BitVec"), "{err}");
+    }
 }

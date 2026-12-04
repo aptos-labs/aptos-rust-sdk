@@ -1928,4 +1928,21 @@ mod tests {
         assert_eq!(parsed.bytes.len(), 7856);
         assert!(parsed.bytes.iter().all(|&b| b == 0));
     }
+
+    #[test]
+    fn test_ed25519_account_authenticator_bcs_roundtrip() {
+        let auth = AccountAuthenticator::ed25519(vec![0x55; 32], vec![0x66; 64]);
+        let bytes = aptos_bcs::to_bytes(&auth).unwrap();
+        let back: AccountAuthenticator = aptos_bcs::from_bytes(&bytes).unwrap();
+        assert_eq!(back, auth);
+    }
+
+    #[test]
+    fn test_single_key_authenticator_bcs_rejects_keyless() {
+        // SingleKey { AnyPublicKey::Keyless(..), .. }: the SDK does not model
+        // keyless material, so parsing must fail rather than misread it.
+        let bytes = [2u8, 3, 0, 0];
+        let err = aptos_bcs::from_bytes::<AccountAuthenticator>(&bytes).unwrap_err();
+        assert!(err.to_string().contains("keyless"), "{err}");
+    }
 }
