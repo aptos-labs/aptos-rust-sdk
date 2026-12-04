@@ -9,19 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - SLH-DSA-SHA2-128s post-quantum signature support (AIP-137), modeled on
-  `aptos-ts-sdk` PR #802 and matching `aptos-core`'s on-chain types:
-  `SlhDsaSha2128sPrivateKey` / `SlhDsaSha2128sPublicKey` /
+  `aptos-ts-sdk` PR #802 / PR #1000 and matching `aptos-core`'s on-chain
+  types: `SlhDsaSha2128sPrivateKey` / `SlhDsaSha2128sPublicKey` /
   `SlhDsaSha2128sSignature` (48-byte three-seed private key, 32-byte public
-  key, 7,856-byte signature), `SlhDsaSha2128sAccount` (SingleKey), SLH keys
-  inside `MultiKeyAccount`, and BIP-39 derivation via
-  `Mnemonic::derive_slh_dsa_sha2_128s_key` /
-  `Mnemonic::derive_slh_dsa_sha2_128s_key_at_path` (requiring a 5-segment
-  fully hardened Aptos path `m/44'/637'/a'/c'/i'`, using the cross-SDK
-  SLIP-0010-style `"SLH-DSA-SHA2-128s seed"` hardened derivation). Behind
-  the new opt-in `slh-dsa-sha2-128s` feature (also in `full`), mirroring
-  the TS SDK's optional `@noble/post-quantum` dependency. On-chain
-  verification of these transactions is feature-gated (Aptos feature flag
-  107), so they only verify on networks where that feature is enabled.
+  key, 7,856-byte signature), `SlhDsaSha2128sAccount` (SingleKey), and SLH
+  keys inside `MultiKeyAccount` (mnemonic key derivation is deferred until
+  finalized). Behind the new opt-in `slh-dsa-sha2-128s` feature (also in
+  `full`), mirroring the TS SDK's optional `@noble/post-quantum` dependency.
+  On-chain verification of these transactions is feature-gated (Aptos feature
+  flag 107), so they only verify on networks where that feature is enabled.
 - `AnyPublicKeyVariant::FederatedKeyless` (4) and
   `AnyPublicKeyVariant::SlhDsaSha2_128s` (5), matching the on-chain
   `AnyPublicKey` enum.

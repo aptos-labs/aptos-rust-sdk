@@ -30,13 +30,6 @@ pub const SLH_DSA_SHA2_128S_PUBLIC_KEY_LENGTH: usize = 32;
 /// SLH-DSA-SHA2-128s signature length in bytes.
 pub const SLH_DSA_SHA2_128S_SIGNATURE_LENGTH: usize = 7856;
 
-/// SLIP-0010-style master-key seed string for SLH-DSA-SHA2-128s.
-///
-/// Non-standard (there is no registered SLIP-0010 curve for SLH-DSA): this is
-/// exactly the `"SLH-DSA-SHA2-128s seed"` string the TypeScript SDK uses, so
-/// both SDKs derive the same keys from the same mnemonic and path.
-pub const SLH_DSA_SHA2_128S_SLIP0010_SEED: &str = "SLH-DSA-SHA2-128s seed";
-
 type SlhSigningKey = slh_dsa::SigningKey<slh_dsa::Sha2_128s>;
 type SlhVerifyingKey = slh_dsa::VerifyingKey<slh_dsa::Sha2_128s>;
 type SlhSignature = slh_dsa::Signature<slh_dsa::Sha2_128s>;
@@ -132,60 +125,6 @@ impl SlhDsaSha2128sPrivateKey {
                 "invalid AIP-80 format: expected prefix '{PREFIX}'"
             )))
         }
-    }
-
-    /// Derives the three seeds from a seed and hardened path components.
-    ///
-    /// SLIP-0010-style derivation exactly as the TypeScript SDK performs it:
-    /// the master key is `HMAC-SHA512(key = "SLH-DSA-SHA2-128s seed", seed)`,
-    /// each child is `HMAC-SHA512(chain_code, 0x00 || key || index_be)` with
-    /// the hardened bit already applied to `index`, and the resulting 48-byte
-    /// private key is `derived_key(32) || chain_code[..16]`.
-    #[cfg(any(feature = "mnemonic", test))]
-    pub(crate) fn derive_seeds(seed: &[u8], encoded_components: &[u32]) -> [u8; 48] {
-        use hmac::{Hmac, KeyInit, Mac};
-        use sha2::Sha512;
-
-        type HmacSha512 = Hmac<Sha512>;
-
-        let mut mac = HmacSha512::new_from_slice(SLH_DSA_SHA2_128S_SLIP0010_SEED.as_bytes())
-            .expect("HMAC accepts keys of any length");
-        mac.update(seed);
-        let result = mac.finalize().into_bytes();
-
-        let mut key = [0u8; 32];
-        let mut chain_code = [0u8; 32];
-        key.copy_from_slice(&result[..32]);
-        chain_code.copy_from_slice(&result[32..]);
-
-        for &encoded in encoded_components {
-            let mut data = Vec::with_capacity(1 + 32 + 4);
-            data.push(0u8);
-            data.extend_from_slice(&key);
-            data.extend_from_slice(&encoded.to_be_bytes());
-
-            let mut mac =
-                HmacSha512::new_from_slice(&chain_code).expect("HMAC accepts keys of any length");
-            mac.update(&data);
-            let result = mac.finalize().into_bytes();
-
-            key.copy_from_slice(&result[..32]);
-            chain_code.copy_from_slice(&result[32..]);
-            zeroize::Zeroize::zeroize(&mut data);
-        }
-
-        let mut seeds = [0u8; SLH_DSA_SHA2_128S_PRIVATE_KEY_LENGTH];
-        seeds[..32].copy_from_slice(&key);
-        seeds[32..].copy_from_slice(&chain_code[..16]);
-        zeroize::Zeroize::zeroize(&mut key);
-        zeroize::Zeroize::zeroize(&mut chain_code);
-        seeds
-    }
-
-    /// Derives a private key from `seed` at the given hardened path.
-    #[cfg(any(feature = "mnemonic", test))]
-    pub(crate) fn from_seed_and_path(seed: &[u8], encoded_components: &[u32]) -> Self {
-        Self::from_seeds(Self::derive_seeds(seed, encoded_components))
     }
 
     /// Returns the private key as bytes (the 48-byte three seeds).
@@ -747,54 +686,5 @@ mod tests {
     fn test_inner_key_zeroizes_on_drop() {
         fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
         assert_zeroize_on_drop::<SlhSigningKey>();
-    }
-
-    /// HD derivation vectors ported from `aptos-ts-sdk`'s `hdKey.test.ts`
-    /// (PR #802): seed `000102...0f`, SLIP-0010 with the
-    /// `"SLH-DSA-SHA2-128s seed"` master-key string, hardened-only.
-    #[test]
-    fn test_hd_derivation_ts_vectors() {
-        const HARDENED: u32 = 0x8000_0000;
-        let seed = const_hex::decode("000102030405060708090a0b0c0d0e0f").unwrap();
-        let vectors: &[(&[u32], &str)] = &[
-            (
-                &[],
-                "53c14b2681fcca8600d3ac7ce3459d6ceece7abc0a3b4c0376fc845c1b6503d66c5107d9484171c02f9eb0409849fceb",
-            ),
-            (
-                &[HARDENED],
-                "473049c70d5414379363b94f52de6b194c9f1651cb6a11b80cfee19f6ca67975201cdbec137ff57e2e9cd434fca0680d",
-            ),
-            (
-                &[HARDENED, 1 | HARDENED],
-                "b609bf21df9baae65045e2bb8c200e97fbf86201f58e4187197a60bfc827158e6ba452ffe50f57849c022b24d01ac123",
-            ),
-            (
-                &[HARDENED, 1 | HARDENED, 2 | HARDENED],
-                "60b55f07c62916f7f27a96be371a9e87adedb9acabd84d25c41e8aa5c8c326e2e64024132f8833181bc2ab008541ef2b",
-            ),
-            (
-                &[HARDENED, 1 | HARDENED, 2 | HARDENED, 2 | HARDENED],
-                "fb7242320fc3bc620587cfdfa54c2abed7d034f6c616ade3a9ad1780a099b268ed7a5bea0297711e997ff199b24bb82b",
-            ),
-            (
-                &[
-                    HARDENED,
-                    1 | HARDENED,
-                    2 | HARDENED,
-                    2 | HARDENED,
-                    0x3B9A_CA00 | HARDENED,
-                ],
-                "c72d4e3fb352a785aa375be20e0767ae20edbce1e18de90e0ea6e9d1677d17e84a410bb833bf091655dfabde17cc2011",
-            ),
-        ];
-        for (path, expected_hex) in vectors {
-            let key = SlhDsaSha2128sPrivateKey::from_seed_and_path(&seed, path);
-            assert_eq!(
-                const_hex::encode(key.to_bytes()),
-                *expected_hex,
-                "path {path:?}"
-            );
-        }
     }
 }
