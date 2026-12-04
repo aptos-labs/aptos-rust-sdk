@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [unreleased]
 
+## [0.9.0] - 2026-12-04
+
 ### Added
 - `MultiKeySignature::new_for_num_keys(signatures, num_keys)`, which
   encodes the signer `BitVec` with `ceil(num_keys / 8)` bytes like
@@ -63,7 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deterministic signatures are byte-identical; the shared cross-SDK vector
   file still passes unchanged. The upstream crate's MSRV is now 1.87 (below
   this crate's 1.95).
-- **Breaking (requires minor release `0.9.0`)**: `AnySignature.variant` is
+- **Breaking**: `AnySignature.variant` is
   now typed as the new `AnySignatureVariant` enum instead of
   `AnyPublicKeyVariant`, and both `AnyPublicKeyVariant` and
   `AnySignatureVariant` are marked `#[non_exhaustive]`. `AnyPublicKey` and
@@ -156,6 +158,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   produced an address that could never authenticate on-chain.
 
 ### Security
+- Bumped `curve25519-dalek` from 5.0.0 to 5.1.0, clearing
+  [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620), and
+  bumped `pin-project-lite` from 0.2.18 to 0.2.19 in `Cargo.lock`.
+  `curve25519-dalek` is transitive via `ed25519-dalek`; library consumers
+  still resolve their own copy, but this repo's `Cargo.lock` (CI, examples,
+  and git checkouts) is no longer flagged by `cargo audit` / `cargo deny`.
 - SLH-DSA-SHA2-128s private-key construction no longer leaves unzeroized
   copies of the secret seeds behind: the stack buffer in
   `SlhDsaSha2128sPrivateKey::generate` / `from_bytes`, the decoded buffer in
@@ -826,6 +834,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - This SDK is independent of `aptos-core` for faster compilation
 - Minimum Supported Rust Version (MSRV): 1.90
 
+[0.9.0]: https://github.com/aptos-labs/aptos-rust-sdk/releases/tag/sdk-v0.9.0
 [0.8.1]: https://github.com/aptos-labs/aptos-rust-sdk/releases/tag/sdk-v0.8.1
 [0.8.0]: https://github.com/aptos-labs/aptos-rust-sdk/releases/tag/sdk-v0.8.0
 [0.7.2]: https://github.com/aptos-labs/aptos-rust-sdk/releases/tag/sdk-v0.7.2
