@@ -114,9 +114,9 @@ jobs:
             fi
           elif [[ "$TAG" == sdk-v* ]]; then
             EXPECTED="${TAG#sdk-v}"
-            ACTUAL=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
+            ACTUAL=$(grep '^version' crates/aptos-sdk/Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
             if [[ "$ACTUAL" != "$EXPECTED" ]]; then
-              echo "::error::Tag ${TAG} does not match workspace version ${ACTUAL}"
+              echo "::error::Tag ${TAG} does not match crates/aptos-sdk/Cargo.toml version ${ACTUAL}"
               exit 1
             fi
           fi
