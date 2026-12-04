@@ -23,7 +23,7 @@ use crate::error::{AptosError, AptosResult};
 use serde::{Deserialize, Serialize};
 use slh_dsa::signature::{Keypair as _, Signer as SlhSigner, Verifier as SlhVerifier};
 use std::fmt;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// SLH-DSA-SHA2-128s private key length in bytes (SK seed || PRF seed || PK seed).
 pub const SLH_DSA_SHA2_128S_PRIVATE_KEY_LENGTH: usize = 48;
@@ -61,10 +61,13 @@ pub struct SlhDsaSha2128sPrivateKey {
 }
 
 impl SlhDsaSha2128sPrivateKey {
-    fn from_seeds(seeds: [u8; SLH_DSA_SHA2_128S_PRIVATE_KEY_LENGTH]) -> Self {
+    /// Builds the key from a borrowed seed array, copying it straight into
+    /// the (zeroize-on-drop) struct so callers can keep their temporary in
+    /// a [`Zeroizing`] wrapper instead of moving an unprotected copy in.
+    fn from_seeds(seeds: &[u8; SLH_DSA_SHA2_128S_PRIVATE_KEY_LENGTH]) -> Self {
         Self {
-            inner: signing_key_from_seeds(&seeds),
-            seeds,
+            inner: signing_key_from_seeds(seeds),
+            seeds: *seeds,
         }
     }
 
@@ -74,10 +77,10 @@ impl SlhDsaSha2128sPrivateKey {
     ///
     /// Panics if the operating system RNG fails.
     pub fn generate() -> Self {
-        let mut seeds = [0u8; SLH_DSA_SHA2_128S_PRIVATE_KEY_LENGTH];
-        rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut seeds)
+        let mut seeds = Zeroizing::new([0u8; SLH_DSA_SHA2_128S_PRIVATE_KEY_LENGTH]);
+        rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut *seeds)
             .expect("OS RNG failure while generating SLH-DSA-SHA2-128s key");
-        Self::from_seeds(seeds)
+        Self::from_seeds(&seeds)
     }
 
     /// Creates a private key from raw bytes.
@@ -94,9 +97,9 @@ impl SlhDsaSha2128sPrivateKey {
                 bytes.len()
             )));
         }
-        let mut seeds = [0u8; SLH_DSA_SHA2_128S_PRIVATE_KEY_LENGTH];
+        let mut seeds = Zeroizing::new([0u8; SLH_DSA_SHA2_128S_PRIVATE_KEY_LENGTH]);
         seeds.copy_from_slice(bytes);
-        Ok(Self::from_seeds(seeds))
+        Ok(Self::from_seeds(&seeds))
     }
 
     /// Creates a private key from a hex string.
@@ -106,7 +109,8 @@ impl SlhDsaSha2128sPrivateKey {
     /// Returns [`AptosError::Hex`] on invalid hex, or
     /// [`AptosError::InvalidPrivateKey`] if not exactly 48 bytes.
     pub fn from_hex(hex_str: &str) -> AptosResult<Self> {
-        let bytes = const_hex::decode(hex_str)?;
+        // The decoded seed bytes are secret: wipe the intermediate buffer.
+        let bytes = Zeroizing::new(const_hex::decode(hex_str)?);
         Self::from_bytes(&bytes)
     }
 
@@ -130,11 +134,24 @@ impl SlhDsaSha2128sPrivateKey {
     }
 
     /// Returns the private key as bytes (the 48-byte three seeds).
+    ///
+    /// The returned array is a plain copy of secret material that is **not**
+    /// wiped when dropped; prefer [`Self::to_bytes_zeroizing`] unless you need
+    /// an owned `[u8; 48]`.
     pub fn to_bytes(&self) -> [u8; SLH_DSA_SHA2_128S_PRIVATE_KEY_LENGTH] {
         self.seeds
     }
 
+    /// Returns the private key bytes (the 48-byte three seeds) in a
+    /// [`Zeroizing`] wrapper that wipes the copy when it is dropped.
+    pub fn to_bytes_zeroizing(&self) -> Zeroizing<[u8; SLH_DSA_SHA2_128S_PRIVATE_KEY_LENGTH]> {
+        Zeroizing::new(self.seeds)
+    }
+
     /// Returns the private key as a hex string.
+    ///
+    /// The returned `String` holds secret material and is not wiped on drop;
+    /// wrap it in [`Zeroizing`] if it must not linger in memory.
     pub fn to_hex(&self) -> String {
         const_hex::encode_prefixed(self.seeds)
     }
@@ -142,8 +159,13 @@ impl SlhDsaSha2128sPrivateKey {
     /// Returns the private key in AIP-80 format.
     ///
     /// AIP-80 format: `slh-dsa-sha2-128s-priv-0x{hex_bytes}`
+    ///
+    /// The returned `String` holds secret material and is not wiped on drop;
+    /// wrap it in [`Zeroizing`] if it must not linger in memory.
     pub fn to_aip80(&self) -> String {
-        format!("slh-dsa-sha2-128s-priv-{}", self.to_hex())
+        // Wipe the intermediate hex string; only the returned value remains.
+        let hex = Zeroizing::new(self.to_hex());
+        format!("slh-dsa-sha2-128s-priv-{}", hex.as_str())
     }
 
     /// Returns the corresponding public key.
@@ -410,6 +432,34 @@ impl SlhDsaSha2128sSignature {
     /// Returns the signature as a hex string.
     pub fn to_hex(&self) -> String {
         const_hex::encode_prefixed(&self.bytes)
+    }
+
+    /// Creates a signature from an AIP-80 format string.
+    ///
+    /// AIP-80 format: `slh-dsa-sha2-128s-sig-0x{hex_bytes}` (the prefix
+    /// `aptos-crypto` defines for this scheme's signatures).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AptosError::InvalidSignature`] if the prefix is missing,
+    /// [`AptosError::Hex`] on invalid hex, or
+    /// [`AptosError::InvalidSignature`] if not exactly 7,856 bytes.
+    pub fn from_aip80(s: &str) -> AptosResult<Self> {
+        const PREFIX: &str = "slh-dsa-sha2-128s-sig-";
+        if let Some(hex_part) = s.strip_prefix(PREFIX) {
+            Self::from_hex(hex_part)
+        } else {
+            Err(AptosError::InvalidSignature(format!(
+                "invalid AIP-80 format: expected prefix '{PREFIX}'"
+            )))
+        }
+    }
+
+    /// Returns the signature in AIP-80 format.
+    ///
+    /// AIP-80 format: `slh-dsa-sha2-128s-sig-0x{hex_bytes}`
+    pub fn to_aip80(&self) -> String {
+        format!("slh-dsa-sha2-128s-sig-{}", self.to_hex())
     }
 
     /// BCS-serialized `AnySignature::SlhDsa_Sha2_128s`:
@@ -688,5 +738,49 @@ mod tests {
     fn test_inner_key_zeroizes_on_drop() {
         fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
         assert_zeroize_on_drop::<SlhSigningKey>();
+    }
+
+    #[test]
+    fn test_to_bytes_zeroizing_matches_to_bytes() {
+        let private_key = &fixture().private_key;
+        let zeroizing = private_key.to_bytes_zeroizing();
+        assert_eq!(*zeroizing, private_key.to_bytes());
+    }
+
+    #[test]
+    fn test_from_hex_rejects_wrong_length() {
+        assert!(SlhDsaSha2128sPrivateKey::from_hex(&"00".repeat(47)).is_err());
+        assert!(SlhDsaSha2128sPrivateKey::from_hex("zz").is_err());
+    }
+
+    #[test]
+    fn test_signature_aip80_roundtrip() {
+        let signature = &fixture().signature;
+        let aip80 = signature.to_aip80();
+        assert!(aip80.starts_with("slh-dsa-sha2-128s-sig-0x"));
+        assert_eq!(
+            SlhDsaSha2128sSignature::from_aip80(&aip80).unwrap().bytes,
+            signature.bytes
+        );
+        // Wrong prefix (public-key prefix) and wrong length are rejected.
+        let wrong_prefix = aip80.replacen("-sig-", "-pub-", 1);
+        assert!(SlhDsaSha2128sSignature::from_aip80(&wrong_prefix).is_err());
+        assert!(SlhDsaSha2128sSignature::from_aip80("slh-dsa-sha2-128s-sig-0x00").is_err());
+    }
+
+    #[test]
+    fn test_tampered_signature_fails() {
+        // Flip one bit in the randomizer (first 16 bytes) and one in the last
+        // byte; neither may verify. Two verifies, no signing.
+        let f = fixture();
+        for pos in [0, SLH_DSA_SHA2_128S_SIGNATURE_LENGTH - 1] {
+            let mut bytes = f.signature.to_bytes();
+            bytes[pos] ^= 0x01;
+            let tampered = SlhDsaSha2128sSignature::from_bytes(&bytes).unwrap();
+            assert!(
+                f.public_key.verify(MESSAGE, &tampered).is_err(),
+                "tampered byte {pos} must not verify"
+            );
+        }
     }
 }
