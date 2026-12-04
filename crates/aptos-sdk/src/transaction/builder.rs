@@ -190,7 +190,6 @@ impl TransactionBuilder {
     /// # Errors
     ///
     /// Returns an error if the transaction cannot be built or signed.
-    #[cfg(feature = "ed25519")]
     pub fn build_and_sign<A: Account>(self, account: &A) -> AptosResult<SignedTransaction> {
         let sender = self.sender.unwrap_or_else(|| account.address());
         let raw_txn = Self {
