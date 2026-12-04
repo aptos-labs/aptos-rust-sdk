@@ -16,9 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
-#[cfg(feature = "ed25519")]
 use crate::transaction::EntryFunction;
-#[cfg(feature = "ed25519")]
 use crate::types::TypeTag;
 
 #[cfg(feature = "faucet")]
@@ -312,7 +310,6 @@ impl Aptos {
     /// Returns an error if building the transaction fails, signing fails (e.g., invalid key),
     /// the transaction cannot be serialized to BCS, the HTTP request fails, or the API returns
     /// an error status code.
-    #[cfg(feature = "ed25519")]
     pub async fn sign_and_submit<A: Account>(
         &self,
         account: &A,
@@ -330,7 +327,6 @@ impl Aptos {
     /// Returns an error if building the transaction fails, signing fails, submission fails,
     /// the transaction times out waiting for commitment, the transaction execution fails,
     /// or any HTTP/API errors occur.
-    #[cfg(feature = "ed25519")]
     pub async fn sign_submit_and_wait<A: Account>(
         &self,
         account: &A,
@@ -400,7 +396,6 @@ impl Aptos {
     /// Returns an error if building the transaction fails, signing fails, the
     /// transaction cannot be serialized to BCS, the HTTP request fails, or the
     /// API returns an error status code.
-    #[cfg(feature = "ed25519")]
     pub async fn sign_and_submit_orderless<A: Account>(
         &self,
         account: &A,
@@ -424,7 +419,6 @@ impl Aptos {
     /// Returns an error if building the transaction fails, signing fails,
     /// submission fails, the transaction times out waiting for commitment, the
     /// transaction execution fails, or any HTTP/API errors occur.
-    #[cfg(feature = "ed25519")]
     pub async fn sign_submit_and_wait_orderless<A: Account>(
         &self,
         account: &A,
@@ -756,7 +750,6 @@ impl Aptos {
     /// Returns an error if building the transfer payload fails (e.g., invalid address),
     /// signing fails, submission fails, the transaction times out, or the transaction
     /// execution fails.
-    #[cfg(feature = "ed25519")]
     pub async fn transfer_apt<A: Account>(
         &self,
         sender: &A,
@@ -775,7 +768,6 @@ impl Aptos {
     /// Returns an error if building the transfer payload fails (e.g., invalid type tag or address),
     /// signing fails, submission fails, the transaction times out, or the transaction
     /// execution fails.
-    #[cfg(feature = "ed25519")]
     pub async fn transfer_coin<A: Account>(
         &self,
         sender: &A,
@@ -802,7 +794,6 @@ impl Aptos {
     /// Returns an error if building the transfer payload fails (e.g. invalid
     /// address), signing fails, submission fails, the transaction times out, or
     /// the transaction execution fails.
-    #[cfg(feature = "ed25519")]
     pub async fn transfer_fungible_asset<A: Account>(
         &self,
         sender: &A,
@@ -825,7 +816,6 @@ impl Aptos {
     ///
     /// Returns an error if building the payload fails, signing fails, submission
     /// fails, the transaction times out, or execution fails.
-    #[cfg(feature = "ed25519")]
     pub async fn transfer_object<A: Account>(
         &self,
         owner: &A,
@@ -844,7 +834,6 @@ impl Aptos {
     ///
     /// Returns an error if building the payload fails, signing fails, submission
     /// fails, the transaction times out, or execution fails.
-    #[cfg(feature = "ed25519")]
     pub async fn transfer_digital_asset<A: Account>(
         &self,
         owner: &A,
@@ -875,7 +864,6 @@ impl Aptos {
     /// Returns an error if fetching the sequence number, gas price, or chain ID
     /// fails; if either challenge signature cannot be produced; if the payload or
     /// transaction cannot be built; or if submission/execution fails.
-    #[cfg(feature = "ed25519")]
     pub async fn rotate_auth_key<A: Account, B: Account>(
         &self,
         current: &A,
@@ -1174,7 +1162,6 @@ impl Aptos {
     ///
     /// Returns an error if building any transaction fails, signing fails, or submission fails
     /// for any transaction in the batch.
-    #[cfg(feature = "ed25519")]
     pub async fn submit_batch<A: Account>(
         &self,
         account: &A,
@@ -1199,7 +1186,6 @@ impl Aptos {
     ///
     /// Returns an error if building any transaction fails, signing fails, submission fails,
     /// any transaction times out waiting for commitment, or any transaction execution fails.
-    #[cfg(feature = "ed25519")]
     pub async fn submit_batch_and_wait<A: Account>(
         &self,
         account: &A,
@@ -1232,7 +1218,6 @@ impl Aptos {
     ///
     /// Returns an error if building any transfer payload fails, signing fails, submission fails,
     /// any transaction times out, or any transaction execution fails.
-    #[cfg(feature = "ed25519")]
     pub async fn batch_transfer_apt<A: Account>(
         &self,
         sender: &A,
@@ -2564,6 +2549,77 @@ mod tests {
             sim_req.body.ends_with(&expected_auth_bytes),
             "simulate request body must end with SingleSender(SingleKey(pk, zeroed 7,856-byte SLH-DSA sig))"
         );
+    }
+
+    // Gated on `slh-dsa-sha2-128s` only (not `ed25519`): proves the
+    // key-type-agnostic signing/submission helpers exist and work in an
+    // SLH-only build (`--no-default-features --features slh-dsa-sha2-128s`).
+    #[cfg(feature = "slh-dsa-sha2-128s")]
+    #[tokio::test]
+    async fn test_submit_helpers_with_slh_dsa_account_without_ed25519() {
+        let server = MockServer::start().await;
+        mount_build_flow(&server, 0, 4).await;
+        mount_submit(&server).await;
+        mount_wait(&server).await;
+
+        let aptos = create_mock_aptos(&server);
+        let account = crate::account::SlhDsaSha2128sAccount::from_private_key(
+            crate::crypto::slh_dsa_sha2_128s::test_support::fixture()
+                .private_key
+                .clone(),
+        );
+        let payload: TransactionPayload =
+            crate::transaction::EntryFunction::apt_transfer(AccountAddress::ONE, 1000)
+                .unwrap()
+                .into();
+
+        let pending = aptos
+            .sign_and_submit(&account, payload.clone())
+            .await
+            .unwrap();
+        assert_eq!(pending.into_inner().hash().to_string(), TEST_TXN_HASH);
+
+        let response = aptos
+            .transfer_apt(&account, AccountAddress::ONE, 1000)
+            .await
+            .unwrap();
+        assert_eq!(
+            response
+                .into_inner()
+                .get("success")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+
+        let results = aptos
+            .submit_batch(&account, vec![payload.clone()])
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+
+        // Every submitted transaction must carry a valid SLH-DSA SingleKey
+        // authenticator for this account.
+        let requests = server.received_requests().await.unwrap();
+        let submits: Vec<_> = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/v1/transactions")
+            .collect();
+        assert_eq!(submits.len(), 3);
+        for req in submits {
+            let signed: SignedTransaction = aptos_bcs::from_bytes(&req.body).unwrap();
+            assert_eq!(signed.sender(), account.address());
+            signed.verify_signature().unwrap();
+        }
+
+        // The offline builder shortcut is likewise scheme-agnostic.
+        let signed = TransactionBuilder::new()
+            .sender(account.address())
+            .sequence_number(0)
+            .payload(payload)
+            .chain_id(ChainId::new(4))
+            .build_and_sign(&account)
+            .unwrap();
+        signed.verify_signature().unwrap();
     }
 
     #[cfg(feature = "ed25519")]

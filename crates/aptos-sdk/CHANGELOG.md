@@ -93,6 +93,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rustup on their next build.
 
 ### Fixed
+- `Aptos::sign_and_submit`, `sign_submit_and_wait`,
+  `sign_and_submit_orderless`, `sign_submit_and_wait_orderless`,
+  `transfer_apt`, `transfer_coin`, `transfer_fungible_asset`,
+  `transfer_object`, `transfer_digital_asset`, `rotate_auth_key`,
+  `submit_batch`, `submit_batch_and_wait`, `batch_transfer_apt` and
+  `TransactionBuilder::build_and_sign` were gated on the `ed25519` feature
+  although they are generic over `Account`, so they did not exist ("no
+  method named `sign_and_submit`") in builds without it, e.g.
+  `--no-default-features --features slh-dsa-sha2-128s`. They are now
+  available with any (or no) key feature. Genuinely Ed25519-specific APIs
+  (`Aptos::create_funded_account`, `FaucetClient::create_and_fund`, which
+  generate an `Ed25519Account`) stay gated.
 - `AccountAuthenticator`'s `Deserialize` (and therefore deserializing a
   `TransactionAuthenticator` or `SignedTransaction` with
   `aptos_bcs::from_bytes`) now reads the on-chain BCS layout for the
