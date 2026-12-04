@@ -370,22 +370,14 @@ fn serialize_account_auth_raw_pair<S: Serializer>(
 
 impl<'de> Deserialize<'de> for AccountAuthenticator {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // The chain wire format for SingleKey/MultiKey does not include
-        // explicit length prefixes for the inner public_key/signature byte runs
-        // (they are typed BCS structs whose total length is parser-recoverable from
-        // their content). This makes a length-agnostic deserializer non-trivial
-        // and out of scope here -- the SDK only ever *constructs* these
-        // authenticators locally and *serializes* them, never deserializes
-        // foreign on-wire bytes back into them.
-        //
-        // For tests that round-trip the SDK's own representation we deserialize
-        // a stable internal layout that matches the prior derive-based Serialize
-        // implementation: ULEB128(len)-prefixed Vec<u8> fields for the
-        // SingleKey/MultiKey variants. This is sufficient for the
-        // existing test_account_authenticator_*_bcs_roundtrip tests, which
-        // serialize *and* deserialize entirely inside the SDK.
+        // Mirror of the on-chain enum. The `SingleKey`/`MultiKey` variants are
+        // parsed field-by-field in the chain's typed layout (see `wire`) and
+        // re-encoded into the SDK's pre-encoded `Vec<u8>` representation, so
+        // this is the exact inverse of the hand-rolled `Serialize` impl above
+        // and accepts chain-produced bytes.
         #[derive(Deserialize)]
-        enum Compat {
+        #[serde(rename = "AccountAuthenticator")]
+        enum Wire {
             Ed25519 {
                 public_key: Ed25519PublicKey,
                 signature: Ed25519Signature,
@@ -395,47 +387,209 @@ impl<'de> Deserialize<'de> for AccountAuthenticator {
                 signature: Vec<u8>,
             },
             SingleKey {
-                public_key: Vec<u8>,
-                signature: Vec<u8>,
+                public_key: wire::AnyPublicKey,
+                signature: wire::AnySignature,
             },
             MultiKey {
-                public_key: Vec<u8>,
-                signature: Vec<u8>,
+                public_key: wire::MultiKeyPublicKey,
+                signature: wire::MultiKeySignature,
             },
             NoAccountAuthenticator,
         }
 
-        Compat::deserialize(deserializer).map(|c| match c {
-            Compat::Ed25519 {
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Ed25519 {
                 public_key,
                 signature,
             } => AccountAuthenticator::Ed25519 {
                 public_key,
                 signature,
             },
-            Compat::MultiEd25519 {
+            Wire::MultiEd25519 {
                 public_key,
                 signature,
             } => AccountAuthenticator::MultiEd25519 {
                 public_key,
                 signature,
             },
-            Compat::SingleKey {
+            Wire::SingleKey {
                 public_key,
                 signature,
             } => AccountAuthenticator::SingleKey {
-                public_key,
-                signature,
+                public_key: public_key.into_bcs_bytes(),
+                signature: signature.into_bcs_bytes(),
             },
-            Compat::MultiKey {
+            Wire::MultiKey {
                 public_key,
                 signature,
             } => AccountAuthenticator::MultiKey {
-                public_key,
-                signature,
+                public_key: public_key.into_bytes::<D::Error>()?,
+                signature: signature.into_bytes::<D::Error>()?,
             },
-            Compat::NoAccountAuthenticator => AccountAuthenticator::NoAccountAuthenticator,
+            Wire::NoAccountAuthenticator => AccountAuthenticator::NoAccountAuthenticator,
         })
+    }
+}
+
+/// Serde mirrors of the on-chain typed structs nested inside
+/// `AccountAuthenticator::{SingleKey, MultiKey}`, used only to *parse* BCS.
+///
+/// Each type deserializes the chain layout and converts back into the SDK's
+/// canonical pre-encoded bytes (`AnyPublicKey::to_bcs_bytes`,
+/// `MultiKeySignature::to_bytes`, ...), so parsing then re-serializing is
+/// byte-identical for every layout the SDK can produce.
+mod wire {
+    use crate::crypto::{AnyPublicKeyVariant, AnySignatureVariant};
+    use serde::Deserialize;
+    use serde::de::Error as _;
+
+    /// Keyless key/signature material is not modelled by this SDK: this
+    /// uninhabited type always fails to deserialize.
+    pub(super) enum Unsupported {}
+
+    impl<'de> Deserialize<'de> for Unsupported {
+        fn deserialize<D: serde::Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+            Err(D::Error::custom(
+                "keyless public keys/signatures are not supported by this SDK",
+            ))
+        }
+    }
+
+    #[derive(Deserialize)]
+    pub(super) enum AnyPublicKey {
+        Ed25519(Vec<u8>),
+        Secp256k1(Vec<u8>),
+        Secp256r1(Vec<u8>),
+        Keyless(Unsupported),
+        FederatedKeyless(Unsupported),
+        SlhDsaSha2_128s(Vec<u8>),
+    }
+
+    impl AnyPublicKey {
+        pub(super) fn into_any(self) -> crate::crypto::AnyPublicKey {
+            let (variant, bytes) = match self {
+                Self::Ed25519(b) => (AnyPublicKeyVariant::Ed25519, b),
+                Self::Secp256k1(b) => (AnyPublicKeyVariant::Secp256k1, b),
+                Self::Secp256r1(b) => (AnyPublicKeyVariant::Secp256r1, b),
+                Self::SlhDsaSha2_128s(b) => (AnyPublicKeyVariant::SlhDsaSha2_128s, b),
+                Self::Keyless(never) | Self::FederatedKeyless(never) => match never {},
+            };
+            crate::crypto::AnyPublicKey::new(variant, bytes)
+        }
+
+        pub(super) fn into_bcs_bytes(self) -> Vec<u8> {
+            self.into_any().to_bcs_bytes()
+        }
+    }
+
+    /// `AssertionSignature` (only the `Secp256r1Ecdsa` variant exists on chain).
+    #[derive(Deserialize)]
+    enum AssertionSignature {
+        Secp256r1Ecdsa { signature: Vec<u8> },
+    }
+
+    /// `PartialAuthenticatorAssertionResponse` (the on-chain `WebAuthn` payload).
+    #[derive(Deserialize)]
+    pub(super) struct WebAuthn {
+        signature: AssertionSignature,
+        authenticator_data: Vec<u8>,
+        client_data_json: Vec<u8>,
+    }
+
+    impl WebAuthn {
+        /// Re-encodes the struct's BCS bytes (the SDK stores these as the
+        /// `AnySignature` payload for the `WebAuthn` shape).
+        fn into_bcs_bytes(self) -> Vec<u8> {
+            let AssertionSignature::Secp256r1Ecdsa { signature } = self.signature;
+            let mut out = Vec::with_capacity(
+                1 + 1
+                    + signature.len()
+                    + 2
+                    + self.authenticator_data.len()
+                    + 2
+                    + self.client_data_json.len(),
+            );
+            out.push(0); // AssertionSignature::Secp256r1Ecdsa
+            for field in [&signature, &self.authenticator_data, &self.client_data_json] {
+                out.extend(crate::crypto::multi_key::uleb128_encode(field.len()));
+                out.extend_from_slice(field);
+            }
+            out
+        }
+    }
+
+    /// On-chain `AnySignature`. Variant 2 is `WebAuthn`: a bare 64-byte
+    /// secp256r1 signature is not a valid on-chain `AnySignature`.
+    #[derive(Deserialize)]
+    pub(super) enum AnySignature {
+        Ed25519(Vec<u8>),
+        Secp256k1(Vec<u8>),
+        WebAuthn(WebAuthn),
+        Keyless(Unsupported),
+        SlhDsaSha2_128s(Vec<u8>),
+    }
+
+    impl AnySignature {
+        pub(super) fn into_any(self) -> crate::crypto::AnySignature {
+            let (variant, bytes) = match self {
+                Self::Ed25519(b) => (AnySignatureVariant::Ed25519, b),
+                Self::Secp256k1(b) => (AnySignatureVariant::Secp256k1, b),
+                Self::WebAuthn(w) => (AnySignatureVariant::Secp256r1, w.into_bcs_bytes()),
+                Self::SlhDsaSha2_128s(b) => (AnySignatureVariant::SlhDsaSha2_128s, b),
+                Self::Keyless(never) => match never {},
+            };
+            crate::crypto::AnySignature::new(variant, bytes)
+        }
+
+        pub(super) fn into_bcs_bytes(self) -> Vec<u8> {
+            self.into_any().to_bcs_bytes()
+        }
+    }
+
+    #[derive(Deserialize)]
+    pub(super) struct MultiKeyPublicKey {
+        public_keys: Vec<AnyPublicKey>,
+        signatures_required: u8,
+    }
+
+    impl MultiKeyPublicKey {
+        /// Re-encodes the chain layout and validates it with the SDK's strict
+        /// [`crate::crypto::MultiKeyPublicKey::from_bytes`] parser.
+        pub(super) fn into_bytes<E: serde::de::Error>(self) -> Result<Vec<u8>, E> {
+            let mut out = crate::crypto::multi_key::uleb128_encode(self.public_keys.len());
+            for pk in self.public_keys {
+                out.extend(pk.into_bcs_bytes());
+            }
+            out.push(self.signatures_required);
+            crate::crypto::MultiKeyPublicKey::from_bytes(&out)
+                .map(|pk| pk.to_bytes())
+                .map_err(E::custom)
+        }
+    }
+
+    #[derive(Deserialize)]
+    pub(super) struct MultiKeySignature {
+        signatures: Vec<AnySignature>,
+        signatures_bitmap: Vec<u8>,
+    }
+
+    impl MultiKeySignature {
+        /// Re-encodes the chain layout and validates it with the SDK's strict
+        /// [`crate::crypto::MultiKeySignature::from_bytes`] parser (which
+        /// preserves the on-wire `BitVec` length).
+        pub(super) fn into_bytes<E: serde::de::Error>(self) -> Result<Vec<u8>, E> {
+            let mut out = crate::crypto::multi_key::uleb128_encode(self.signatures.len());
+            for sig in self.signatures {
+                out.extend(sig.into_bcs_bytes());
+            }
+            out.extend(crate::crypto::multi_key::uleb128_encode(
+                self.signatures_bitmap.len(),
+            ));
+            out.extend_from_slice(&self.signatures_bitmap);
+            crate::crypto::MultiKeySignature::from_bytes(&out)
+                .map(|sig| sig.to_bytes())
+                .map_err(E::custom)
+        }
     }
 }
 
@@ -1119,6 +1273,54 @@ mod tests {
         let deserialized: AccountAuthenticator = aptos_bcs::from_bytes(&serialized).unwrap();
 
         assert_eq!(auth, deserialized);
+    }
+
+    /// `Deserialize` must be the exact inverse of the wire-format `Serialize`
+    /// for `SingleKey` / `MultiKey` (previously it expected an SDK-private,
+    /// length-prefixed layout and failed on chain-format bytes with
+    /// `RemainingInput`).
+    #[test]
+    fn test_single_and_multi_key_authenticator_wire_bcs_roundtrip() {
+        use crate::crypto::{AnyPublicKeyVariant, AnySignatureVariant};
+
+        let ed_pk = AnyPublicKey::new(AnyPublicKeyVariant::Ed25519, vec![0x11; 32]);
+        let k1_pk = AnyPublicKey::new(AnyPublicKeyVariant::Secp256k1, vec![0x04; 65]);
+        let ed_sig = AnySignature::new(AnySignatureVariant::Ed25519, vec![0x22; 64]);
+        // WebAuthn-shaped `AnySignature` payload:
+        // Secp256r1Ecdsa(0) || sig(64) || authenticator_data || client_data_json.
+        let mut webauthn = vec![0x00, 64];
+        webauthn.extend([0x33; 64]);
+        webauthn.extend([3, 0xaa, 0xbb, 0xcc]);
+        webauthn.extend([2, b'{', b'}']);
+        let r1_sig = AnySignature::new(AnySignatureVariant::Secp256r1, webauthn);
+
+        let single = AccountAuthenticator::single_key(ed_pk.to_bcs_bytes(), ed_sig.to_bcs_bytes());
+        let single_webauthn = AccountAuthenticator::single_key(
+            AnyPublicKey::new(AnyPublicKeyVariant::Secp256r1, vec![0x04; 65]).to_bcs_bytes(),
+            r1_sig.to_bcs_bytes(),
+        );
+        let mk_pk = MultiKeyPublicKey::new(vec![ed_pk, k1_pk], 2).unwrap();
+        let mk_sig = MultiKeySignature::new(vec![
+            (0, ed_sig),
+            (
+                1,
+                AnySignature::new(AnySignatureVariant::Secp256k1, vec![0x44; 64]),
+            ),
+        ])
+        .unwrap();
+        let multi = AccountAuthenticator::multi_key(mk_pk.to_bytes(), mk_sig.to_bytes());
+
+        for auth in [single, single_webauthn, multi] {
+            let bytes = aptos_bcs::to_bytes(&auth).unwrap();
+            let back: AccountAuthenticator = aptos_bcs::from_bytes(&bytes).unwrap();
+            assert_eq!(back, auth);
+            assert_eq!(aptos_bcs::to_bytes(&back).unwrap(), bytes);
+
+            let txn_auth = TransactionAuthenticator::single_sender(auth);
+            let bytes = aptos_bcs::to_bytes(&txn_auth).unwrap();
+            let back: TransactionAuthenticator = aptos_bcs::from_bytes(&bytes).unwrap();
+            assert_eq!(back, txn_auth);
+        }
     }
 
     #[test]
