@@ -1095,4 +1095,66 @@ mod tests {
         assert!(ensure_slh_signatures_fit(1 + 9 * 34 + 1, 8).is_ok());
         assert!(ensure_slh_signatures_fit(1 + 9 * 34 + 1, 9).is_err());
     }
+
+    #[test]
+    #[cfg(feature = "ed25519")]
+    fn test_sign_with_indices_uses_requested_keys() {
+        use crate::crypto::Ed25519PrivateKey;
+
+        let keys: Vec<_> = (0..3)
+            .map(|_| AnyPrivateKey::ed25519(Ed25519PrivateKey::generate()))
+            .collect();
+        let account = MultiKeyAccount::new(keys, 2).unwrap();
+
+        let message = b"test message";
+        let signature = account.sign_with_indices(message, &[0, 2]).unwrap();
+        assert!(signature.has_signature(0));
+        assert!(!signature.has_signature(1));
+        assert!(signature.has_signature(2));
+        // 3 keys -> a 1-byte BitVec, as aptos-core encodes it.
+        let bytes = signature.to_bytes();
+        assert_eq!(&bytes[bytes.len() - 2..], &[1, 0b1010_0000]);
+        assert!(account.verify(message, &signature).is_ok());
+    }
+
+    #[test]
+    fn test_ensure_signature_fits_rejects_oversized_signature() {
+        // 8 SLH keys + 24 Ed25519 keys, 32-of-32: every signing set needs
+        // exactly 8 SLH signatures, which pass the SLH-only pre-check, but
+        // the 24 extra Ed25519 signatures push the total past 64 KiB.
+        let mut pks: Vec<_> = (0..8).map(slh_pk).collect();
+        pks.extend((0..24).map(|i| AnyPublicKey::new(AnyPublicKeyVariant::Ed25519, vec![i; 32])));
+        let account = MultiKeyAccount::from_keys(pks, vec![], 32).unwrap();
+
+        let sigs: Vec<_> = (0u8..32)
+            .map(|i| {
+                if i < 8 {
+                    (
+                        i,
+                        AnySignature::new(
+                            crate::crypto::AnySignatureVariant::SlhDsaSha2_128s,
+                            vec![0; 7856],
+                        ),
+                    )
+                } else {
+                    (
+                        i,
+                        AnySignature::new(crate::crypto::AnySignatureVariant::Ed25519, vec![0; 64]),
+                    )
+                }
+            })
+            .collect();
+        let signature = MultiKeySignature::new_for_num_keys(sigs, 32).unwrap();
+        let err = account.ensure_signature_fits(&signature).unwrap_err();
+        assert!(matches!(err, AptosError::Transaction(_)), "{err}");
+        assert!(
+            err.to_string().contains("maximum transaction size"),
+            "{err}"
+        );
+
+        // The same signature minus the Ed25519 ones fits.
+        let small =
+            MultiKeySignature::new_for_num_keys(signature.signatures()[..8].to_vec(), 32).unwrap();
+        assert!(account.ensure_signature_fits(&small).is_ok());
+    }
 }
