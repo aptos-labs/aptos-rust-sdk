@@ -93,6 +93,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rustup on their next build.
 
 ### Fixed
+- `Aptos::simulate`, `estimate_gas`, `simulate_and_submit` and
+  `simulate_submit_and_wait` (and their zero-signature helpers, including
+  the SLH-DSA-SHA2-128s placeholder) were gated on the `ed25519` feature
+  even though they need no Ed25519 code, so they did not exist in builds
+  without it, e.g. `--no-default-features --features slh-dsa-sha2-128s`.
+  They are now available in every feature combination.
 - `MultiKeySignature::from_bytes` now parses strictly like the chain's BCS
   decoder. Before, it read the bitmap from the end of the buffer and
   silently ignored stray bytes between the last signature and the `BitVec`,
