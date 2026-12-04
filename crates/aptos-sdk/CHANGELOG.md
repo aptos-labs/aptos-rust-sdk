@@ -21,6 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `AnyPublicKeyVariant::FederatedKeyless` (4) and
   `AnyPublicKeyVariant::SlhDsaSha2_128s` (5), matching the on-chain
   `AnyPublicKey` enum.
+- `SlhDsaSha2128sPrivateKey::to_bytes_zeroizing()`, returning the 48 seed
+  bytes in a `zeroize::Zeroizing` wrapper that wipes the copy on drop
+  (`to_bytes()` / `to_hex()` / `to_aip80()` keep returning plain values
+  for API compatibility; their docs now note that the copies are not wiped).
+- `SlhDsaSha2128sSignature::to_aip80()` / `from_aip80()` with the
+  `slh-dsa-sha2-128s-sig-` prefix `aptos-crypto` defines for SLH-DSA
+  signatures.
 
 ### Changed
 - `slh-dsa` dependency (behind the `slh-dsa-sha2-128s` feature) bumped from
@@ -72,6 +79,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pinned to 1.95), so downstream consumers on Rust 1.95+ are
   unaffected; contributors will pick up 1.99.1 automatically via
   rustup on their next build.
+
+### Security
+- SLH-DSA-SHA2-128s private-key construction no longer leaves unzeroized
+  copies of the secret seeds behind: the stack buffer in
+  `SlhDsaSha2128sPrivateKey::generate` / `from_bytes`, the decoded buffer in
+  `from_hex` (and so `from_aip80`), and the intermediate hex string in
+  `to_aip80` are now wiped on drop.
 
 ## [0.8.1] - 2026-11-05
 
