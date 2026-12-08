@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [unreleased]
 
+### Added
+- Restored SLIP-0010/BIP-44 mnemonic key derivation for SLH-DSA-SHA2-128s
+  post-quantum accounts, matching `aptos-ts-sdk` PR #1003:
+  `SLH_DSA_SHA2_128S_SLIP0010_SEED`, `DerivationPath::aptos_slh_dsa_sha2_128s`,
+  `Mnemonic::derive_slh_dsa_sha2_128s_key`,
+  `Mnemonic::derive_slh_dsa_sha2_128s_key_at_path` (enforcing a 5-segment
+  fully hardened Aptos path `m/44'/637'/a'/c'/i'`), and
+  `SlhDsaSha2128sAccount::from_mnemonic`. Intermediate derivation buffers and
+  the derived 48-byte seed buffer are wiped on drop via `Zeroizing`.
+
 ## [0.9.0] - 2026-12-04
 
 ### Added
