@@ -107,8 +107,8 @@ pub use multi_key::{
 #[cfg(feature = "slh-dsa-sha2-128s")]
 pub use slh_dsa_sha2_128s::{
     SLH_DSA_SHA2_128S_PRIVATE_KEY_LENGTH, SLH_DSA_SHA2_128S_PUBLIC_KEY_LENGTH,
-    SLH_DSA_SHA2_128S_SIGNATURE_LENGTH, SlhDsaSha2128sPrivateKey, SlhDsaSha2128sPublicKey,
-    SlhDsaSha2128sSignature,
+    SLH_DSA_SHA2_128S_SIGNATURE_LENGTH, SLH_DSA_SHA2_128S_SLIP0010_SEED, SlhDsaSha2128sPrivateKey,
+    SlhDsaSha2128sPublicKey, SlhDsaSha2128sSignature,
 };
 
 // Re-export Secp256k1 types
