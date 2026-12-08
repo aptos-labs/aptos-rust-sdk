@@ -7,20 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [unreleased]
 
-### Added
-- Restored SLIP-0010/BIP-44 mnemonic key derivation for SLH-DSA-SHA2-128s
-  post-quantum accounts, matching `aptos-ts-sdk` PR #1003:
-  `SLH_DSA_SHA2_128S_SLIP0010_SEED`, `DerivationPath::aptos_slh_dsa_sha2_128s`,
-  `Mnemonic::derive_slh_dsa_sha2_128s_key`,
-  `Mnemonic::derive_slh_dsa_sha2_128s_key_at_path` (enforcing a 5-segment
-  fully hardened Aptos path `m/44'/637'/a'/c'/i'`), and
-  `SlhDsaSha2128sAccount::from_mnemonic`. `Mnemonic::from_phrase` strictly
-  validates against the BIP-39 English wordlist and checksum (normalizing
-  whitespace) without leaking the phrase in errors. Intermediate derivation
-  buffers and the derived 48-byte seed buffer are wiped on drop via
-  `Zeroizing`.
-
-## [0.9.0] - 2026-12-04
+## [0.9.0] - 2026-12-08
 
 ### Added
 - `MultiKeySignature::new_for_num_keys(signatures, num_keys)`, which
@@ -31,11 +18,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   types: `SlhDsaSha2128sPrivateKey` / `SlhDsaSha2128sPublicKey` /
   `SlhDsaSha2128sSignature` (48-byte three-seed private key, 32-byte public
   key, 7,856-byte signature), `SlhDsaSha2128sAccount` (SingleKey), and SLH
-  keys inside `MultiKeyAccount` (mnemonic key derivation is deferred until
-  finalized). Behind the new opt-in `slh-dsa-sha2-128s` feature (also in
-  `full`), mirroring the TS SDK's optional `@noble/post-quantum` dependency.
-  On-chain verification of these transactions is feature-gated (Aptos feature
-  flag 107), so they only verify on networks where that feature is enabled.
+  keys inside `MultiKeyAccount`. Behind the new opt-in `slh-dsa-sha2-128s`
+  feature (also in `full`), mirroring the TS SDK's optional
+  `@noble/post-quantum` dependency. On-chain verification of these
+  transactions is feature-gated (Aptos feature flag 107), so they only
+  verify on networks where that feature is enabled.
+- SLIP-0010/BIP-44 mnemonic key derivation for SLH-DSA-SHA2-128s
+  post-quantum accounts, matching `aptos-ts-sdk` PR #1003:
+  `SLH_DSA_SHA2_128S_SLIP0010_SEED`, `SlhDsaSha2128sPrivateKey::derive_seeds`,
+  `SlhDsaSha2128sPrivateKey::from_seed_and_path`,
+  `DerivationPath::aptos_slh_dsa_sha2_128s`,
+  `Mnemonic::derive_slh_dsa_sha2_128s_key`,
+  `Mnemonic::derive_slh_dsa_sha2_128s_key_at_path` (enforcing a 5-segment
+  fully hardened Aptos path `m/44'/637'/a'/c'/i'`), and
+  `SlhDsaSha2128sAccount::from_mnemonic`. `Mnemonic::from_phrase` strictly
+  validates against the BIP-39 English wordlist and checksum (normalizing
+  whitespace) without leaking the phrase in errors. Intermediate derivation
+  buffers and the derived 48-byte seed buffer are wiped on drop via
+  `Zeroizing`.
 - `AnyPublicKeyVariant::FederatedKeyless` (4) and
   `AnyPublicKeyVariant::SlhDsaSha2_128s` (5), matching the on-chain
   `AnyPublicKey` enum.
@@ -171,6 +171,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   produced an address that could never authenticate on-chain.
 
 ### Security
+- Raised the `serde_json` dependency floor in `Cargo.toml` (and synced
+  `Cargo.lock`) from `1.0.154` to `1.0.157`, clearing
+  [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649) and
+  [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650).
 - Bumped `curve25519-dalek` from 5.0.0 to 5.1.0, clearing
   [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620), and
   bumped `pin-project-lite` from 0.2.18 to 0.2.19 in `Cargo.lock`.
