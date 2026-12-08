@@ -14,8 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Mnemonic::derive_slh_dsa_sha2_128s_key`,
   `Mnemonic::derive_slh_dsa_sha2_128s_key_at_path` (enforcing a 5-segment
   fully hardened Aptos path `m/44'/637'/a'/c'/i'`), and
-  `SlhDsaSha2128sAccount::from_mnemonic`. Intermediate derivation buffers and
-  the derived 48-byte seed buffer are wiped on drop via `Zeroizing`.
+  `SlhDsaSha2128sAccount::from_mnemonic`. `Mnemonic::from_phrase` strictly
+  validates against the BIP-39 English wordlist and checksum (normalizing
+  whitespace) without leaking the phrase in errors. Intermediate derivation
+  buffers and the derived 48-byte seed buffer are wiped on drop via
+  `Zeroizing`.
 
 ## [0.9.0] - 2026-12-04
 

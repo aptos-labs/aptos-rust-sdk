@@ -348,18 +348,22 @@ impl Mnemonic {
         })
     }
 
-    /// Creates a mnemonic from an existing phrase.
+    /// Creates a mnemonic from an existing BIP-39 English phrase.
+    ///
+    /// Strictly validates the phrase against the BIP-39 English wordlist and
+    /// checksum, normalizing whitespace between words.
     ///
     /// # Errors
     ///
-    /// Returns an error if the phrase is not a valid BIP-39 mnemonic.
+    /// Returns [`AptosError::InvalidMnemonic`] if the phrase is not a valid
+    /// BIP-39 English mnemonic (invalid checksum, unknown word, wrong word
+    /// count, or empty input). Error messages never include the mnemonic phrase.
     pub fn from_phrase(phrase: &str) -> AptosResult<Self> {
-        // Validate the mnemonic
-        let _mnemonic = bip39::Mnemonic::parse_normalized(phrase)
+        let mnemonic = bip39::Mnemonic::parse_in_normalized(bip39::Language::English, phrase)
             .map_err(|e| AptosError::InvalidMnemonic(e.to_string()))?;
 
         Ok(Self {
-            phrase: phrase.to_string(),
+            phrase: mnemonic.to_string(),
         })
     }
 
@@ -388,7 +392,8 @@ impl Mnemonic {
     /// never happen because the phrase is validated during construction, but
     /// returning an error is safer than panicking.
     pub fn to_seed_with_passphrase(&self, passphrase: &str) -> AptosResult<[u8; 64]> {
-        let mnemonic = bip39::Mnemonic::parse_normalized(&self.phrase).map_err(|e| {
+        let parsed = bip39::Mnemonic::parse_in_normalized(bip39::Language::English, &self.phrase);
+        let mnemonic = parsed.map_err(|e| {
             AptosError::InvalidMnemonic(format!("internal error: mnemonic re-parse failed: {e}"))
         })?;
 
@@ -710,6 +715,48 @@ mod tests {
     #[test]
     fn test_invalid_mnemonic() {
         assert!(Mnemonic::from_phrase("invalid mnemonic phrase").is_err());
+    }
+
+    #[test]
+    fn test_mnemonic_bip39_english_validation_and_redaction() {
+        let valid =
+            "shoot island position soft burden budget tooth cruel issue economy destroy above";
+        let with_whitespace = "  shoot   island\tposition\nsoft burden budget tooth cruel issue economy destroy above  ";
+        let parsed = Mnemonic::from_phrase(with_whitespace).unwrap();
+        assert_eq!(parsed.phrase(), valid);
+        assert_eq!(
+            parsed.to_seed().unwrap(),
+            Mnemonic::from_phrase(valid).unwrap().to_seed().unwrap()
+        );
+
+        let invalid_cases = [
+            // 12 valid English BIP-39 words, bad checksum ("above" -> "abandon")
+            "shoot island position soft burden budget tooth cruel issue economy destroy abandon",
+            // Unknown word not in the BIP-39 English wordlist
+            "shoot island position soft burden budget tooth cruel issue economy destroy notaword",
+            // Wrong word count (11 words)
+            "shoot island position soft burden budget tooth cruel issue economy destroy",
+            // Empty and whitespace-only inputs
+            "",
+            "   ",
+            "\t\n",
+        ];
+
+        for phrase in invalid_cases {
+            let err = Mnemonic::from_phrase(phrase).unwrap_err();
+            assert!(
+                matches!(err, AptosError::InvalidMnemonic(_)),
+                "expected InvalidMnemonic, got {err:?}"
+            );
+            let display = err.to_string();
+            let debug = format!("{err:?}");
+            for secret_word in phrase.split_whitespace() {
+                assert!(
+                    !display.contains(secret_word) && !debug.contains(secret_word),
+                    "error leaked mnemonic word '{secret_word}': {display}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1042,6 +1089,13 @@ mod tests {
             .derive_slh_dsa_sha2_128s_key_at_path(&valid_custom)
             .unwrap();
         assert_ne!(key_default.to_bytes(), key_custom.to_bytes());
+
+        // Maximum valid 31-bit hardened index (2^31 - 1) succeeds.
+        let max_index_path = DerivationPath::from_str("m/44'/637'/2147483647'/0'/0'").unwrap();
+        let key_max = mnemonic
+            .derive_slh_dsa_sha2_128s_key_at_path(&max_index_path)
+            .unwrap();
+        assert_ne!(key_default.to_bytes(), key_max.to_bytes());
 
         // Reject anything other than 5 hardened segments starting with 44'/637'.
         for invalid in [
