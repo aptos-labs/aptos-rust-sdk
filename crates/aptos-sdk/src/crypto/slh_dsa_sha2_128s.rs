@@ -34,7 +34,7 @@ pub const SLH_DSA_SHA2_128S_SIGNATURE_LENGTH: usize = 7856;
 
 /// SLIP-0010-style master-key seed string for SLH-DSA-SHA2-128s.
 ///
-/// Non-standard (there is no registered SLIP-0010 curve for SLH-DSA): this is
+/// Note: This is not standardized but is described in AIP-137. This is
 /// exactly the `"SLH-DSA-SHA2-128s seed"` string the TypeScript SDK uses, so
 /// both SDKs derive the same keys from the same mnemonic and path.
 pub const SLH_DSA_SHA2_128S_SLIP0010_SEED: &str = "SLH-DSA-SHA2-128s seed";
@@ -186,6 +186,7 @@ impl SlhDsaSha2128sPrivateKey {
 
         let mut seeds = Zeroizing::new([0u8; SLH_DSA_SHA2_128S_PRIVATE_KEY_LENGTH]);
         seeds[..32].copy_from_slice(&*key);
+        // See [AIP-137](https://github.com/aptos-foundation/AIPs/blob/main/aips/aip-137-post-quantum-aptos-accounts-via-slh-dsa-sha2-128s.md#support-for-slip-0010-hd-wallets) for why it is okay to rely partially on the chain code here.
         seeds[32..].copy_from_slice(&chain_code[..16]);
         seeds
     }

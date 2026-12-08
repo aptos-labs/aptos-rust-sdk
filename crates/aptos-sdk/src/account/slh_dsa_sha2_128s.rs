@@ -75,17 +75,20 @@ impl SlhDsaSha2128sAccount {
         Ok(Self::from_private_key(private_key))
     }
 
-    /// Creates an account from a BIP-39 mnemonic phrase.
+    /// Creates an account from a BIP-39 English mnemonic phrase.
     ///
-    /// Uses the standard Aptos hardened derivation path
-    /// `m/44'/637'/0'/0'/index'` with the SLIP-0010-style
-    /// `"SLH-DSA-SHA2-128s seed"` master-key string, matching the TypeScript
-    /// SDK's `SlhDsaSha2128sPrivateKey.fromDerivationPath`.
+    /// Strictly validates the phrase against the BIP-39 English wordlist and
+    /// checksum (normalizing whitespace) and derives the key using the standard
+    /// Aptos hardened derivation path `m/44'/637'/0'/0'/index'` with the
+    /// SLIP-0010-style `"SLH-DSA-SHA2-128s seed"` master-key string, matching
+    /// the TypeScript SDK's `SlhDsaSha2128sPrivateKey.fromDerivationPath`.
     ///
     /// # Errors
     ///
-    /// Returns an error if the mnemonic phrase is invalid or if key
-    /// derivation fails.
+    /// Returns [`crate::error::AptosError::InvalidMnemonic`] if the mnemonic
+    /// phrase is invalid (bad checksum, unknown word, wrong word count, or
+    /// empty input) without leaking the phrase, or
+    /// [`crate::error::AptosError::KeyDerivation`] if `index >= 2^31`.
     #[cfg(feature = "mnemonic")]
     pub fn from_mnemonic(mnemonic: &str, index: u32) -> AptosResult<Self> {
         let mnemonic = Mnemonic::from_phrase(mnemonic)?;
@@ -269,7 +272,29 @@ mod tests {
         let account3 = SlhDsaSha2128sAccount::from_mnemonic(mnemonic, 1).unwrap();
         assert_ne!(account.address(), account3.address());
 
-        assert!(SlhDsaSha2128sAccount::from_mnemonic("invalid mnemonic phrase", 0).is_err());
+        // Whitespace-normalized phrase derives the exact same account.
+        let padded = "  abandon   abandon\tabandon\nabandon abandon abandon abandon abandon abandon abandon abandon about  ";
+        let account_padded = SlhDsaSha2128sAccount::from_mnemonic(padded, 0).unwrap();
+        assert_eq!(account.address(), account_padded.address());
+
+        // Invalid checksum (12 valid English words), unknown word, wrong word
+        // count, and empty/whitespace-only inputs are rejected without leaking
+        // any mnemonic words in the error message.
+        for invalid in [
+            "shoot island position soft burden budget tooth cruel issue economy destroy abandon",
+            "shoot island position soft burden budget tooth cruel issue economy destroy notaword",
+            "shoot island position soft burden budget tooth cruel issue economy destroy",
+            "",
+            "   ",
+        ] {
+            let err = SlhDsaSha2128sAccount::from_mnemonic(invalid, 0).unwrap_err();
+            assert!(matches!(err, crate::error::AptosError::InvalidMnemonic(_)));
+            let msg = format!("{err} {err:?}");
+            for word in invalid.split_whitespace() {
+                assert!(!msg.contains(word), "error leaked mnemonic word '{word}'");
+            }
+        }
+
         assert!(SlhDsaSha2128sAccount::from_mnemonic(mnemonic, 0x8000_0000).is_err());
     }
 }
