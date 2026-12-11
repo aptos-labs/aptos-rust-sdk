@@ -766,12 +766,18 @@ pub struct MultiKeySignature {
     /// bit 7 of byte 0, index 7 is bit 0 of byte 0, and so on. This matches
     /// aptos-core's `aptos_bitvec::BitVec` (`0b1000_0000 >> pos`); see `new`.
     bitmap: [u8; 4],
-    /// Number of `BitVec` bytes on the wire (1..=4). [`Self::new`] always
-    /// uses 4 (accepted by the chain); [`Self::from_bytes`] keeps the length
-    /// it parsed so chain-produced signatures (whose `BitVec` is
-    /// `ceil(num_keys / 8)` bytes) re-serialize byte-for-byte.
-    bitmap_len: u8,
+    /// Number of `BitVec` bytes on the wire (1..=[`MAX_BITVEC_BYTES`]).
+    /// [`Self::new`] always uses 4 and [`Self::new_for_num_keys`] uses
+    /// `ceil(num_keys / 8)`; [`Self::from_bytes`] keeps the length it parsed
+    /// so chain-accepted signatures re-serialize byte-for-byte. Bytes past the
+    /// first 4 are always zero (no signer index can exceed 31), so only their
+    /// count is stored.
+    bitmap_len: u16,
 }
+
+/// Maximum serialized `BitVec` length accepted by aptos-core
+/// (`aptos_bitvec::MAX_BUCKETS`).
+const MAX_BITVEC_BYTES: usize = 8192;
 
 impl MultiKeySignature {
     /// Creates a new multi-key signature from individual signatures.
@@ -871,8 +877,29 @@ impl MultiKeySignature {
             )));
         }
         let mut sig = Self::new(signatures)?;
-        sig.bitmap_len = num_keys.div_ceil(8) as u8;
+        sig.bitmap_len = num_keys.div_ceil(8) as u16;
         Ok(sig)
+    }
+
+    /// Returns a copy with every signature payload replaced by zero bytes of
+    /// the same length, keeping each variant, the signer indices and the
+    /// exact on-wire `BitVec` length, so the result serializes to the same
+    /// number of bytes (used for transaction simulation).
+    pub(crate) fn with_zeroed_signatures(&self) -> Self {
+        Self {
+            signatures: self
+                .signatures
+                .iter()
+                .map(|(index, sig)| {
+                    (
+                        *index,
+                        AnySignature::new(sig.variant, vec![0u8; sig.bytes.len()]),
+                    )
+                })
+                .collect(),
+            bitmap: self.bitmap,
+            bitmap_len: self.bitmap_len,
+        }
     }
 
     /// Returns the number of signatures.
@@ -920,10 +947,13 @@ impl MultiKeySignature {
             bytes.extend(sig.to_bcs_bytes());
         }
 
-        // BitVec BCS prefix: ULEB128(bitmap_len), bitmap_len <= 4.
-        bytes.push(self.bitmap_len);
-        // Bitmap bytes.
-        bytes.extend_from_slice(&self.bitmap[..self.bitmap_len as usize]);
+        // BitVec BCS: ULEB128(bitmap_len) || bitmap bytes. Bytes past the
+        // fourth (only present when parsed from such input) are all zero.
+        let bitmap_len = usize::from(self.bitmap_len);
+        bytes.extend(uleb128_encode(bitmap_len));
+        let stored = bitmap_len.min(self.bitmap.len());
+        bytes.extend_from_slice(&self.bitmap[..stored]);
+        bytes.resize(bytes.len() + (bitmap_len - stored), 0);
 
         bytes
     }
@@ -933,8 +963,9 @@ impl MultiKeySignature {
     /// Parsing is strict, matching the chain's BCS decoder:
     /// `ULEB128(num_sigs) || BCS(AnySignature) * num_sigs || ULEB128(n) || n bitmap bytes`,
     /// with canonical `ULEB128` lengths and no bytes left over anywhere. The
-    /// `BitVec` may be 1 to 4 bytes long (the chain encodes `ceil(num_keys / 8)`
-    /// bytes; this SDK always writes 4).
+    /// `BitVec` may be 1 to 8,192 bytes long, like aptos-core's `BitVec`
+    /// (canonically `ceil(num_keys / 8)` bytes), but no bit at index 32 or
+    /// above may be set. The parsed length is preserved by [`Self::to_bytes`].
     ///
     /// # Errors
     ///
@@ -944,15 +975,16 @@ impl MultiKeySignature {
     /// - Any `ULEB128` length is malformed or non-canonical
     /// - Any signature variant byte is invalid, or a signature is too large
     ///   (or, for SLH-DSA-SHA2-128s, not exactly 7,856 bytes)
-    /// - The `BitVec` is empty or longer than 4 bytes
+    /// - The `BitVec` is empty, longer than 8,192 bytes, or has a bit set at
+    ///   index 32 or above
     /// - The bitmap doesn't match the number of signatures
     /// - Trailing bytes follow the `BitVec`
     pub fn from_bytes(bytes: &[u8]) -> AptosResult<Self> {
         // SECURITY: Limit individual signature size to prevent DoS via large allocations.
         // Largest supported signature is SLH-DSA-SHA2-128s at 7,856 bytes.
         const MAX_SIGNATURE_SIZE: usize = SLH_DSA_SHA2_128S_SIGNATURE_LEN;
-        // Max BitVec bytes for MAX_NUM_OF_KEYS (32) signers.
-        const MAX_BITMAP_LEN: usize = MAX_NUM_OF_KEYS / 8;
+        // BitVec bytes that can hold a signer bit (MAX_NUM_OF_KEYS = 32).
+        const SIGNER_BITMAP_LEN: usize = MAX_NUM_OF_KEYS / 8;
 
         if bytes.is_empty() {
             return Err(AptosError::InvalidSignature("bytes too short".into()));
@@ -1012,9 +1044,9 @@ impl MultiKeySignature {
             AptosError::InvalidSignature("invalid ULEB128 BitVec length prefix".into())
         })?;
         offset += len_bytes;
-        if bitmap_len == 0 || bitmap_len > MAX_BITMAP_LEN {
+        if bitmap_len == 0 || bitmap_len > MAX_BITVEC_BYTES {
             return Err(AptosError::InvalidSignature(format!(
-                "MultiKeySignature: BitVec length prefix must be 1..={MAX_BITMAP_LEN}, \
+                "MultiKeySignature: BitVec length prefix must be 1..={MAX_BITVEC_BYTES}, \
                  got {bitmap_len}"
             )));
         }
@@ -1029,8 +1061,15 @@ impl MultiKeySignature {
                 "trailing bytes after MultiKeySignature BitVec".into(),
             ));
         }
+        let bitvec = &bytes[offset..bitmap_end];
+        let stored = bitmap_len.min(SIGNER_BITMAP_LEN);
+        if bitvec[stored..].iter().any(|&b| b != 0) {
+            return Err(AptosError::InvalidSignature(format!(
+                "MultiKeySignature: BitVec has a signer bit set at index >= {MAX_NUM_OF_KEYS}"
+            )));
+        }
         let mut bitmap = [0u8; 4];
-        bitmap[..bitmap_len].copy_from_slice(&bytes[offset..bitmap_end]);
+        bitmap[..stored].copy_from_slice(&bitvec[..stored]);
 
         // MSB-first bit order (matches aptos-core's `aptos_bitvec::BitVec`).
         let mut signer_indices = Vec::with_capacity(num_sigs);
@@ -1050,11 +1089,11 @@ impl MultiKeySignature {
         }
 
         let signatures = signer_indices.into_iter().zip(parsed).collect();
-        #[allow(clippy::cast_possible_truncation)] // bitmap_len <= 4
+        #[allow(clippy::cast_possible_truncation)] // bitmap_len <= MAX_BITVEC_BYTES (8192)
         Ok(Self {
             signatures,
             bitmap,
-            bitmap_len: bitmap_len as u8,
+            bitmap_len: bitmap_len as u16,
         })
     }
 }
@@ -1925,8 +1964,15 @@ mod tests {
 
     #[test]
     fn test_multi_key_signature_from_bytes_bad_bitvec_prefix() {
-        // [num_sigs=1][variant=0][len=0][BitVec len=5 (> 4)][5 bytes]
-        let err = MultiKeySignature::from_bytes(&[1, 0, 0, 5, 0x80, 0, 0, 0, 0]).unwrap_err();
+        // [num_sigs=1][variant=0][len=0][BitVec len=8193 (> 8192)][8193 bytes]
+        let mut bytes = vec![1u8, 0, 0];
+        bytes.extend(uleb128_encode(8193));
+        bytes.push(0x80);
+        bytes.resize(bytes.len() + 8192, 0);
+        let err = MultiKeySignature::from_bytes(&bytes).unwrap_err();
+        assert!(err.to_string().contains("BitVec length prefix"));
+        // An empty BitVec is rejected too.
+        let err = MultiKeySignature::from_bytes(&[1, 0, 0, 0]).unwrap_err();
         assert!(err.to_string().contains("BitVec length prefix"));
     }
 
@@ -2237,5 +2283,52 @@ mod tests {
         bytes.extend([4, 0x80, 0]);
         let err = MultiKeySignature::from_bytes(&bytes).unwrap_err();
         assert!(err.to_string().contains("too short for BitVec"), "{err}");
+    }
+
+    /// `MultiKeySignature` bytes: one Ed25519 signature followed by a
+    /// `BitVec` of the given raw bytes.
+    fn one_sig_with_bitvec(bitvec: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![1u8, 0x00, 0x40];
+        bytes.extend_from_slice(&[0xaa; 64]);
+        bytes.extend(uleb128_encode(bitvec.len()));
+        bytes.extend_from_slice(bitvec);
+        bytes
+    }
+
+    #[test]
+    fn test_multi_key_signature_accepts_long_zero_padded_bitvec() {
+        // aptos-core's BitVec accepts up to 8192 bytes; only set bits matter.
+        for len in [5usize, 8, 32, 8192] {
+            let mut bitvec = vec![0u8; len];
+            bitvec[0] = 0b1000_0000;
+            let bytes = one_sig_with_bitvec(&bitvec);
+            let sig = MultiKeySignature::from_bytes(&bytes)
+                .unwrap_or_else(|e| panic!("{len}-byte BitVec must parse: {e}"));
+            assert_eq!(sig.num_signatures(), 1);
+            assert!(sig.has_signature(0));
+            assert_eq!(sig.bitmap(), &[0b1000_0000, 0, 0, 0]);
+            // Round-trips byte-for-byte (same hash as the chain computes).
+            assert_eq!(sig.to_bytes(), bytes, "{len}-byte BitVec round-trip");
+        }
+    }
+
+    #[test]
+    fn test_multi_key_signature_rejects_long_bitvec_with_high_bits() {
+        // A set bit at index >= 32 can never be a valid MultiKey signer.
+        for (len, byte, bit) in [(5usize, 4usize, 0x80u8), (8, 7, 0x01), (8192, 8191, 0x01)] {
+            let mut bitvec = vec![0u8; len];
+            bitvec[0] = 0b1000_0000;
+            bitvec[byte] |= bit;
+            let bytes = one_sig_with_bitvec(&bitvec);
+            assert!(
+                MultiKeySignature::from_bytes(&bytes).is_err(),
+                "{len}/{byte}"
+            );
+        }
+        // Longer than aptos-core's 8192-byte BitVec maximum.
+        let mut bitvec = vec![0u8; 8193];
+        bitvec[0] = 0b1000_0000;
+        let err = MultiKeySignature::from_bytes(&one_sig_with_bitvec(&bitvec)).unwrap_err();
+        assert!(err.to_string().contains("8192"), "{err}");
     }
 }

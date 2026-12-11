@@ -428,9 +428,30 @@ impl MultiKeyAccount {
             .collect()
     }
 
+    /// The `threshold` owned keys [`Self::sign_message`] signs with.
+    ///
+    /// Non-SLH-DSA keys are picked first (in index order), then SLH-DSA keys,
+    /// so the signing set needs as few ~7.9 KB SLH-DSA-SHA2-128s signatures as
+    /// possible -- the same best case [`Self::new`] / [`Self::from_keys`]
+    /// assume when deciding whether the account can sign at all. The result is
+    /// sorted by signer index.
+    fn default_signing_keys(&self) -> Vec<&(u8, AnyPrivateKey)> {
+        let is_slh = |key: &AnyPrivateKey| key.variant() == AnyPublicKeyVariant::SlhDsaSha2_128s;
+        let mut keys: Vec<_> = self
+            .private_keys
+            .iter()
+            .filter(|(_, key)| !is_slh(key))
+            .chain(self.private_keys.iter().filter(|(_, key)| is_slh(key)))
+            .take(self.threshold() as usize)
+            .collect();
+        keys.sort_by_key(|(index, _)| *index);
+        keys
+    }
+
     /// Signs a message using the owned private keys.
     ///
-    /// Will use up to `threshold` keys for signing.
+    /// Signs with exactly `threshold` owned keys, preferring non-SLH-DSA keys
+    /// so the signature stays as small (and fast to produce) as possible.
     ///
     /// # Errors
     ///
@@ -447,10 +468,9 @@ impl MultiKeyAccount {
             });
         }
 
-        let signing_keys = &self.private_keys[..threshold];
+        let signing_keys = self.default_signing_keys();
         self.ensure_signing_set_fits(signing_keys.iter().map(|(_, key)| key))?;
 
-        // Sign with the first `threshold` keys
         let signatures: Vec<_> = signing_keys
             .iter()
             .map(|(index, key)| (*index, key.sign(message)))
@@ -1156,5 +1176,73 @@ mod tests {
         let small =
             MultiKeySignature::new_for_num_keys(signature.signatures()[..8].to_vec(), 32).unwrap();
         assert!(account.ensure_signature_fits(&small).is_ok());
+    }
+
+    #[test]
+    #[cfg(all(feature = "ed25519", feature = "slh-dsa-sha2-128s"))]
+    fn test_default_signing_set_prefers_non_slh_keys() {
+        use crate::crypto::Ed25519PrivateKey;
+
+        // Audit repro: [SLH x9, Ed25519], threshold 9. `new` accepts it because
+        // the Ed25519 key + 8 SLH keys fit; signing must pick that set rather
+        // than the first 9 (all-SLH) keys, which can never fit.
+        let slh = crate::crypto::slh_dsa_sha2_128s::test_support::fixture()
+            .private_key
+            .clone();
+        let mut keys: Vec<_> = (0..9)
+            .map(|_| AnyPrivateKey::slh_dsa_sha2_128s(slh.clone()))
+            .collect();
+        keys.push(AnyPrivateKey::ed25519(Ed25519PrivateKey::generate()));
+        let account = MultiKeyAccount::new(keys, 9).unwrap();
+
+        let indices: Vec<u8> = account
+            .default_signing_keys()
+            .iter()
+            .map(|(i, _)| *i)
+            .collect();
+        assert_eq!(indices, vec![0, 1, 2, 3, 4, 5, 6, 7, 9]);
+        assert!(
+            account
+                .ensure_signing_set_fits(account.default_signing_keys().iter().map(|(_, k)| k))
+                .is_ok()
+        );
+
+        // Mixed order: non-SLH keys first, final set sorted by index.
+        let keys = vec![
+            AnyPrivateKey::slh_dsa_sha2_128s(slh.clone()),
+            AnyPrivateKey::ed25519(Ed25519PrivateKey::generate()),
+            AnyPrivateKey::slh_dsa_sha2_128s(slh.clone()),
+            AnyPrivateKey::ed25519(Ed25519PrivateKey::generate()),
+        ];
+        let account = MultiKeyAccount::new(keys, 3).unwrap();
+        let indices: Vec<u8> = account
+            .default_signing_keys()
+            .iter()
+            .map(|(i, _)| *i)
+            .collect();
+        assert_eq!(indices, vec![0, 1, 3]);
+    }
+
+    #[test]
+    #[cfg(all(feature = "ed25519", feature = "slh-dsa-sha2-128s"))]
+    fn test_sign_message_prefers_non_slh_key() {
+        use crate::crypto::Ed25519PrivateKey;
+
+        // 1-of-2 [SLH, Ed25519]: the (small, fast) Ed25519 key must sign.
+        let slh = crate::crypto::slh_dsa_sha2_128s::test_support::fixture()
+            .private_key
+            .clone();
+        let keys = vec![
+            AnyPrivateKey::slh_dsa_sha2_128s(slh),
+            AnyPrivateKey::ed25519(Ed25519PrivateKey::generate()),
+        ];
+        let account = MultiKeyAccount::new(keys, 1).unwrap();
+        let message = b"prefer non-SLH";
+        let signature = account.sign_message(message).unwrap();
+        assert!(!signature.has_signature(0));
+        assert!(signature.has_signature(1));
+        assert!(account.verify(message, &signature).is_ok());
+        let bytes = Account::sign(&account, message).unwrap();
+        assert_eq!(bytes, signature.to_bytes());
     }
 }

@@ -455,8 +455,37 @@ mod wire {
         }
     }
 
+    /// Exact on-chain byte lengths of the key/signature material nested in
+    /// `AnyPublicKey` / `AnySignature`. aptos-core's typed deserializers reject
+    /// any other length, so the SDK must too: otherwise it would accept (and
+    /// hash) authenticators the chain cannot even parse.
+    const ED25519_PUBLIC_KEY_LEN: usize = 32;
+    const ED25519_SIGNATURE_LEN: usize = 64;
+    /// SEC1 uncompressed point. aptos-core's parsers also tolerate other
+    /// point encodings, but they always re-serialize as 65 bytes, so any other
+    /// length would make the SDK's transaction hash / auth key diverge from
+    /// the chain's.
+    const SECP256_PUBLIC_KEY_LEN: usize = 65;
+    const SECP256_SIGNATURE_LEN: usize = 64;
+    const SLH_DSA_SHA2_128S_PUBLIC_KEY_LEN: usize = 32;
+    const SLH_DSA_SHA2_128S_SIGNATURE_LEN: usize = 7856;
+
+    fn check_len(what: &str, bytes: &[u8], expected: usize) -> Result<(), String> {
+        if bytes.len() == expected {
+            Ok(())
+        } else {
+            Err(format!(
+                "{what} must be {expected} bytes, got {}",
+                bytes.len()
+            ))
+        }
+    }
+
+    /// Raw serde mirror of the on-chain `AnyPublicKey` enum; lengths are
+    /// validated by the `TryFrom` conversion into [`AnyPublicKey`].
     #[derive(Deserialize)]
-    pub(super) enum AnyPublicKey {
+    #[serde(rename = "AnyPublicKey")]
+    enum AnyPublicKeyRepr {
         Ed25519(Vec<u8>),
         Secp256k1(Vec<u8>),
         Secp256r1(Vec<u8>),
@@ -465,20 +494,52 @@ mod wire {
         SlhDsaSha2_128s(Vec<u8>),
     }
 
-    impl AnyPublicKey {
-        pub(super) fn into_any(self) -> crate::crypto::AnyPublicKey {
-            let (variant, bytes) = match self {
-                Self::Ed25519(b) => (AnyPublicKeyVariant::Ed25519, b),
-                Self::Secp256k1(b) => (AnyPublicKeyVariant::Secp256k1, b),
-                Self::Secp256r1(b) => (AnyPublicKeyVariant::Secp256r1, b),
-                Self::SlhDsaSha2_128s(b) => (AnyPublicKeyVariant::SlhDsaSha2_128s, b),
-                Self::Keyless(never) | Self::FederatedKeyless(never) => match never {},
-            };
-            crate::crypto::AnyPublicKey::new(variant, bytes)
-        }
+    /// On-chain `AnyPublicKey`, with exact per-variant length validation.
+    #[derive(Deserialize)]
+    #[serde(try_from = "AnyPublicKeyRepr")]
+    pub(super) struct AnyPublicKey(crate::crypto::AnyPublicKey);
 
+    impl TryFrom<AnyPublicKeyRepr> for AnyPublicKey {
+        type Error = String;
+
+        fn try_from(repr: AnyPublicKeyRepr) -> Result<Self, String> {
+            let (variant, bytes, what, expected) = match repr {
+                AnyPublicKeyRepr::Ed25519(b) => (
+                    AnyPublicKeyVariant::Ed25519,
+                    b,
+                    "Ed25519 public key",
+                    ED25519_PUBLIC_KEY_LEN,
+                ),
+                AnyPublicKeyRepr::Secp256k1(b) => (
+                    AnyPublicKeyVariant::Secp256k1,
+                    b,
+                    "Secp256k1 public key",
+                    SECP256_PUBLIC_KEY_LEN,
+                ),
+                AnyPublicKeyRepr::Secp256r1(b) => (
+                    AnyPublicKeyVariant::Secp256r1,
+                    b,
+                    "Secp256r1 public key",
+                    SECP256_PUBLIC_KEY_LEN,
+                ),
+                AnyPublicKeyRepr::SlhDsaSha2_128s(b) => (
+                    AnyPublicKeyVariant::SlhDsaSha2_128s,
+                    b,
+                    "SLH-DSA-SHA2-128s public key",
+                    SLH_DSA_SHA2_128S_PUBLIC_KEY_LEN,
+                ),
+                AnyPublicKeyRepr::Keyless(never) | AnyPublicKeyRepr::FederatedKeyless(never) => {
+                    match never {}
+                }
+            };
+            check_len(what, &bytes, expected)?;
+            Ok(Self(crate::crypto::AnyPublicKey::new(variant, bytes)))
+        }
+    }
+
+    impl AnyPublicKey {
         pub(super) fn into_bcs_bytes(self) -> Vec<u8> {
-            self.into_any().to_bcs_bytes()
+            self.0.to_bcs_bytes()
         }
     }
 
@@ -518,10 +579,13 @@ mod wire {
         }
     }
 
-    /// On-chain `AnySignature`. Variant 2 is `WebAuthn`: a bare 64-byte
-    /// secp256r1 signature is not a valid on-chain `AnySignature`.
+    /// Raw serde mirror of the on-chain `AnySignature`. Variant 2 is
+    /// `WebAuthn`: a bare 64-byte secp256r1 signature is not a valid on-chain
+    /// `AnySignature`. Lengths are validated by the `TryFrom` conversion into
+    /// [`AnySignature`].
     #[derive(Deserialize)]
-    pub(super) enum AnySignature {
+    #[serde(rename = "AnySignature")]
+    enum AnySignatureRepr {
         Ed25519(Vec<u8>),
         Secp256k1(Vec<u8>),
         WebAuthn(WebAuthn),
@@ -529,20 +593,50 @@ mod wire {
         SlhDsaSha2_128s(Vec<u8>),
     }
 
-    impl AnySignature {
-        pub(super) fn into_any(self) -> crate::crypto::AnySignature {
-            let (variant, bytes) = match self {
-                Self::Ed25519(b) => (AnySignatureVariant::Ed25519, b),
-                Self::Secp256k1(b) => (AnySignatureVariant::Secp256k1, b),
-                Self::WebAuthn(w) => (AnySignatureVariant::Secp256r1, w.into_bcs_bytes()),
-                Self::SlhDsaSha2_128s(b) => (AnySignatureVariant::SlhDsaSha2_128s, b),
-                Self::Keyless(never) => match never {},
-            };
-            crate::crypto::AnySignature::new(variant, bytes)
-        }
+    /// On-chain `AnySignature`, with exact per-variant length validation.
+    #[derive(Deserialize)]
+    #[serde(try_from = "AnySignatureRepr")]
+    pub(super) struct AnySignature(crate::crypto::AnySignature);
 
+    impl TryFrom<AnySignatureRepr> for AnySignature {
+        type Error = String;
+
+        fn try_from(repr: AnySignatureRepr) -> Result<Self, String> {
+            let (variant, bytes) = match repr {
+                AnySignatureRepr::Ed25519(b) => {
+                    check_len("Ed25519 signature", &b, ED25519_SIGNATURE_LEN)?;
+                    (AnySignatureVariant::Ed25519, b)
+                }
+                AnySignatureRepr::Secp256k1(b) => {
+                    check_len("Secp256k1 signature", &b, SECP256_SIGNATURE_LEN)?;
+                    (AnySignatureVariant::Secp256k1, b)
+                }
+                AnySignatureRepr::WebAuthn(w) => {
+                    let AssertionSignature::Secp256r1Ecdsa { signature } = &w.signature;
+                    check_len(
+                        "WebAuthn secp256r1 signature",
+                        signature,
+                        SECP256_SIGNATURE_LEN,
+                    )?;
+                    (AnySignatureVariant::Secp256r1, w.into_bcs_bytes())
+                }
+                AnySignatureRepr::SlhDsaSha2_128s(b) => {
+                    check_len(
+                        "SLH-DSA-SHA2-128s signature",
+                        &b,
+                        SLH_DSA_SHA2_128S_SIGNATURE_LEN,
+                    )?;
+                    (AnySignatureVariant::SlhDsaSha2_128s, b)
+                }
+                AnySignatureRepr::Keyless(never) => match never {},
+            };
+            Ok(Self(crate::crypto::AnySignature::new(variant, bytes)))
+        }
+    }
+
+    impl AnySignature {
         pub(super) fn into_bcs_bytes(self) -> Vec<u8> {
-            self.into_any().to_bcs_bytes()
+            self.0.to_bcs_bytes()
         }
     }
 
@@ -663,35 +757,24 @@ fn zeroed_multi_ed25519_signature(signature: &[u8]) -> Vec<u8> {
 
 /// Rebuilds a BCS-encoded `MultiKeySignature` blob with every inner `AnySignature`
 /// payload zeroed, while preserving the signature count (leading ULEB128), each
-/// signature's variant tag and length framing, and the trailing `BitVec` bitmap.
+/// signature's variant tag and length framing, and the trailing `BitVec` bitmap
+/// (including its exact on-wire length).
 ///
 /// The `MultiKeySignature` wire layout is
-/// `ULEB128(num_sigs) || (variant || ULEB128(len) || payload).. || ULEB128(4) || bitmap(4)`.
+/// `ULEB128(num_sigs) || (variant || ULEB128(len) || payload).. || ULEB128(n) || bitmap(n)`.
 /// A naive length-preserving zeroing of the whole blob destroys the signature
 /// count, the per-signature variant tags/length prefixes, and the bitmap, so the
 /// fullnode cannot parse it back into a `MultiKeySignature`. Here we parse the
 /// structure, zero only the signature payload bytes (keeping each variant and
 /// byte length), and re-serialize so the result still deserializes into a valid
-/// `MultiKeySignature` with the same signer count and bitmap.
+/// `MultiKeySignature` with the same signer count, bitmap and total size as the
+/// real signature (so simulated gas/size matches the submitted transaction).
 fn zeroed_multi_key_signature(signature: &[u8]) -> Vec<u8> {
-    use crate::crypto::{AnySignature, MultiKeySignature};
-
-    let Ok(parsed) = MultiKeySignature::from_bytes(signature) else {
+    match crate::crypto::MultiKeySignature::from_bytes(signature) {
+        Ok(parsed) => parsed.with_zeroed_signatures().to_bytes(),
         // Not SDK-produced / unparseable: preserve length as a last resort.
-        return vec![0u8; signature.len()];
-    };
-    let rebuilt: Vec<(u8, AnySignature)> = parsed
-        .signatures()
-        .iter()
-        .map(|(index, sig)| {
-            (
-                *index,
-                AnySignature::new(sig.variant, vec![0u8; sig.bytes.len()]),
-            )
-        })
-        .collect();
-    MultiKeySignature::new(rebuilt)
-        .map_or_else(|_| vec![0u8; signature.len()], |sig| sig.to_bytes())
+        Err(_) => vec![0u8; signature.len()],
+    }
 }
 
 /// Builds a BCS-encoded zeroed `AnySignature::SlhDsa_Sha2_128s` (7,856 zero
@@ -1944,5 +2027,122 @@ mod tests {
         let bytes = [2u8, 3, 0, 0];
         let err = aptos_bcs::from_bytes::<AccountAuthenticator>(&bytes).unwrap_err();
         assert!(err.to_string().contains("keyless"), "{err}");
+    }
+
+    /// BCS `AccountAuthenticator::SingleKey` with raw (unvalidated) inner
+    /// lengths: tag 2 || `AnyPublicKey(pk_tag, pk_len)` || `AnySignature(sig_tag, sig_len)`.
+    fn raw_single_key_bytes(pk_tag: u8, pk_len: usize, sig_tag: u8, sig_len: usize) -> Vec<u8> {
+        use crate::crypto::multi_key::uleb128_encode;
+        let mut bytes = vec![2u8, pk_tag];
+        bytes.extend(uleb128_encode(pk_len));
+        bytes.extend(std::iter::repeat_n(0x11u8, pk_len));
+        bytes.push(sig_tag);
+        bytes.extend(uleb128_encode(sig_len));
+        bytes.extend(std::iter::repeat_n(0x22u8, sig_len));
+        bytes
+    }
+
+    #[test]
+    fn test_single_key_authenticator_bcs_rejects_wrong_inner_lengths() {
+        // (pk_tag, pk_len, sig_tag, sig_len): every case violates an exact
+        // aptos-core length (Ed25519 32/64, secp256k1 65/64, secp256r1 pk 65,
+        // SLH-DSA-SHA2-128s 32/7856), so the chain cannot parse it.
+        let cases: &[(u8, usize, u8, usize)] = &[
+            (5, 31, 4, 7856),
+            (5, 32, 4, 100),
+            (5, 0, 4, 0),
+            (5, 33, 4, 7857),
+            (5, 32, 4, 7855),
+            (0, 31, 0, 64),
+            (0, 32, 0, 63),
+            (0, 33, 0, 65),
+            (1, 33, 1, 64),
+            (1, 64, 1, 64),
+            (1, 65, 1, 63),
+            (2, 33, 0, 64),
+        ];
+        for &(pk_tag, pk_len, sig_tag, sig_len) in cases {
+            let bytes = raw_single_key_bytes(pk_tag, pk_len, sig_tag, sig_len);
+            let err = aptos_bcs::from_bytes::<AccountAuthenticator>(&bytes).expect_err(&format!(
+                "pk({pk_tag}, {pk_len}) sig({sig_tag}, {sig_len}) must not decode"
+            ));
+            assert!(err.to_string().contains("must be"), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_single_key_authenticator_bcs_accepts_exact_inner_lengths() {
+        for (pk_tag, pk_len, sig_tag, sig_len) in
+            [(5u8, 32, 4u8, 7856), (0, 32, 0, 64), (1, 65, 1, 64)]
+        {
+            let bytes = raw_single_key_bytes(pk_tag, pk_len, sig_tag, sig_len);
+            let auth: AccountAuthenticator = aptos_bcs::from_bytes(&bytes).unwrap();
+            assert_eq!(aptos_bcs::to_bytes(&auth).unwrap(), bytes);
+        }
+    }
+
+    /// BCS `AccountAuthenticator::SingleKey` with a secp256r1 key and a
+    /// `WebAuthn` signature whose inner ECDSA signature is `sig_len` bytes.
+    fn raw_webauthn_single_key_bytes(sig_len: usize) -> Vec<u8> {
+        use crate::crypto::multi_key::uleb128_encode;
+        let mut bytes = vec![2u8, 2, 65];
+        bytes.extend([0x04u8; 65]);
+        bytes.extend([2u8, 0]); // AnySignature::WebAuthn, AssertionSignature::Secp256r1Ecdsa
+        bytes.extend(uleb128_encode(sig_len));
+        bytes.extend(std::iter::repeat_n(0x33u8, sig_len));
+        bytes.extend([3u8, 1, 2, 3]); // authenticator_data
+        bytes.extend([2u8, b'{', b'}']); // client_data_json
+        bytes
+    }
+
+    #[test]
+    fn test_single_key_authenticator_bcs_webauthn_signature_length() {
+        let ok = raw_webauthn_single_key_bytes(64);
+        let auth: AccountAuthenticator = aptos_bcs::from_bytes(&ok).unwrap();
+        assert_eq!(aptos_bcs::to_bytes(&auth).unwrap(), ok);
+
+        for sig_len in [0, 63, 65] {
+            let bad = raw_webauthn_single_key_bytes(sig_len);
+            let err = aptos_bcs::from_bytes::<AccountAuthenticator>(&bad).unwrap_err();
+            assert!(err.to_string().contains("WebAuthn"), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_multi_key_authenticator_bcs_rejects_wrong_inner_lengths() {
+        // MultiKey { 1 Ed25519 key of 31 bytes, threshold 1 } || sig: rejected.
+        let mut bytes = vec![3u8, 1, 0, 31];
+        bytes.extend([0x11u8; 31]);
+        bytes.push(1);
+        bytes.extend([1u8, 0, 64]);
+        bytes.extend([0x22u8; 64]);
+        bytes.extend([1u8, 0b1000_0000]);
+        assert!(aptos_bcs::from_bytes::<AccountAuthenticator>(&bytes).is_err());
+    }
+
+    #[test]
+    fn test_zeroed_multi_key_signature_preserves_bitvec_length() {
+        // 1-of-2 Ed25519 signed by aptos-core / `new_for_num_keys`: a 1-byte
+        // BitVec, 69 bytes total. Simulation must not grow it to a 4-byte
+        // BitVec (72 bytes), or gas/size estimates diverge from the real txn.
+        for bitvec in [vec![0b1000_0000u8], vec![0b1000_0000, 0, 0, 0, 0, 0]] {
+            let mut input = vec![0x01u8, 0x00, 0x40];
+            input.extend_from_slice(&[0xaa; 64]);
+            input.extend(crate::crypto::multi_key::uleb128_encode(bitvec.len()));
+            input.extend_from_slice(&bitvec);
+
+            let mut expected = vec![0x01u8, 0x00, 0x40];
+            expected.extend_from_slice(&[0u8; 64]);
+            expected.extend(crate::crypto::multi_key::uleb128_encode(bitvec.len()));
+            expected.extend_from_slice(&bitvec);
+
+            assert_eq!(zeroed_multi_key_signature(&input), expected);
+            let auth = AccountAuthenticator::multi_key(vec![1, 2, 3], input);
+            let AccountAuthenticator::MultiKey { signature, .. } = auth.for_simulate_endpoint()
+            else {
+                panic!("expected MultiKey after simulate rewrite");
+            };
+            assert_eq!(signature, expected);
+        }
     }
 }

@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [unreleased]
 
+### Fixed
+- Decoding a `SingleKey` (or `MultiKey`) `AccountAuthenticator` from BCS now
+  enforces aptos-core's exact key/signature lengths: Ed25519 32 / 64 bytes,
+  secp256k1 65 / 64, secp256r1 public key 65 and `WebAuthn` ECDSA signature
+  64, SLH-DSA-SHA2-128s 32 / 7,856. Wrong-length material used to decode
+  successfully even though the chain cannot parse it.
+- `MultiKeyAccount::sign_message` (and so `Account::sign`,
+  `sign_transaction` and the high-level signing helpers) now signs with the
+  owned non-SLH-DSA keys first, then SLH-DSA keys (signers sorted by index),
+  instead of the first `threshold` owned keys. Accounts that
+  `MultiKeyAccount::new` accepts because *some* signing set fits in 64 KiB
+  (e.g. 9 SLH keys + 1 Ed25519 key, threshold 9) can now actually sign, and
+  signatures are smaller and faster when cheaper keys are available.
+- `AccountAuthenticator::for_simulate_endpoint` (MultiKey) now keeps the
+  original `BitVec` length when zeroing signatures, so simulated
+  transactions are the same size as the real ones (a 1-of-2 Ed25519
+  signature used to grow from 69 to 72 bytes).
+- `MultiKeySignature::from_bytes` now accepts `BitVec`s of up to 8,192 bytes
+  like aptos-core, provided no bit at index 32 or above is set, and
+  re-serializes them byte-for-byte. It used to reject `BitVec`s longer than
+  4 bytes that the chain accepts.
+
 ## [0.9.0] - 2026-12-08
 
 ### Added
@@ -25,9 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   verify on networks where that feature is enabled.
 - SLIP-0010/BIP-44 mnemonic key derivation for SLH-DSA-SHA2-128s
   post-quantum accounts, matching `aptos-ts-sdk` PR #1003:
-  `SLH_DSA_SHA2_128S_SLIP0010_SEED`, `SlhDsaSha2128sPrivateKey::derive_seeds`,
-  `SlhDsaSha2128sPrivateKey::from_seed_and_path`,
-  `DerivationPath::aptos_slh_dsa_sha2_128s`,
+  `SLH_DSA_SHA2_128S_SLIP0010_SEED`, `DerivationPath::aptos_slh_dsa_sha2_128s`,
   `Mnemonic::derive_slh_dsa_sha2_128s_key`,
   `Mnemonic::derive_slh_dsa_sha2_128s_key_at_path` (enforcing a 5-segment
   fully hardened Aptos path `m/44'/637'/a'/c'/i'`), and
@@ -159,7 +179,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   forward, accepts a 1-4 byte `BitVec` and keeps its length on
   re-serialization, and rejects trailing bytes, `BitVec`s longer than
   4 bytes, and SLH-DSA-SHA2-128s signatures that are not exactly 7,856
-  bytes. SDK-built signatures still use a 4-byte `BitVec` (unchanged bytes).
+  bytes. `MultiKeySignature::new` still writes a 4-byte `BitVec`
+  (unchanged bytes); `MultiKeyAccount` signing now writes
+  `ceil(num_keys / 8)` bytes (see "Changed" above).
 - `ULEB128` lengths in `AnyPublicKey::from_bcs_bytes`,
   `AnySignature::from_bcs_bytes`, `MultiKeyPublicKey::from_bytes` and
   `MultiKeySignature::from_bytes` must now be canonical (minimal) and fit
