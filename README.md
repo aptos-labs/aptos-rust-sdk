@@ -11,7 +11,7 @@ A user-friendly, idiomatic Rust SDK for the [Aptos](https://aptos.dev) blockchai
 ## Features
 
 - **Full Blockchain Interaction** &mdash; Connect, explore, and transact on the Aptos blockchain
-- **Multiple Signature Schemes** &mdash; Ed25519, Secp256k1, Secp256r1 (P-256), BLS12-381, and SLH-DSA-SHA2-128s (post-quantum, opt-in)
+- **Multiple Signature Schemes** &mdash; Ed25519, Secp256k1, Secp256r1 (P-256), ML-DSA-44 (post-quantum, FIPS 204), BLS12-381, and SLH-DSA-SHA2-128s (post-quantum, opt-in)
 - **Transaction Building** &mdash; Fluent builder pattern for entry functions, scripts, and multi-agent transactions
 - **Account Management** &mdash; Single-key, multi-key, and multi-sig accounts
 - **Type-Safe Contract Bindings** &mdash; Proc macros for generating Rust bindings from Move ABIs
@@ -69,6 +69,7 @@ async fn main() -> anyhow::Result<()> {
 | `ed25519` | Yes | Ed25519 signature scheme |
 | `secp256k1` | Yes | Secp256k1 ECDSA signatures |
 | `secp256r1` | Yes | Secp256r1 (P-256) ECDSA signatures |
+| `ml-dsa-44` | Yes | FIPS 204 ML-DSA-44 post-quantum signatures |
 | `mnemonic` | Yes | BIP-39 mnemonic phrase support for key derivation |
 | `indexer` | Yes | GraphQL indexer client |
 | `faucet` | Yes | Faucet integration for testnets |
@@ -78,7 +79,7 @@ async fn main() -> anyhow::Result<()> {
 | `cli` | &mdash; | Enables the `aptos-codegen` binary for Move ABI code generation |
 | `e2e` | &mdash; | Enables end-to-end tests against a live network (`ed25519,secp256k1,faucet`) |
 | `fuzzing` | &mdash; | Enables `proptest`/`arbitrary` property-testing infrastructure |
-| `full` | &mdash; | Enable all signature/account/API features (`ed25519,secp256k1,secp256r1,bls,slh-dsa-sha2-128s,indexer,faucet,mnemonic`) |
+| `full` | &mdash; | Enable all signature/account/API features (`ed25519,secp256k1,secp256r1,bls,slh-dsa-sha2-128s,ml-dsa-44,indexer,faucet,mnemonic`) |
 
 ### Minimal Build
 

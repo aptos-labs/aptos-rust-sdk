@@ -23,6 +23,12 @@ pub const MIN_THRESHOLD: u8 = 1;
 const SLH_DSA_SHA2_128S_PUBLIC_KEY_LEN: usize = 32;
 /// SLH-DSA-SHA2-128s signature length; the chain rejects any other length.
 const SLH_DSA_SHA2_128S_SIGNATURE_LEN: usize = 7856;
+/// ML-DSA-44 public key length; the chain rejects any other length.
+/// Defined here (not imported) so the wire-level check is independent of the
+/// `ml-dsa-44` feature.
+const ML_DSA_44_PUBLIC_KEY_LEN: usize = 1312;
+/// ML-DSA-44 signature length; the chain rejects any other length.
+const ML_DSA_44_SIGNATURE_LEN: usize = 2420;
 
 /// Supported signature schemes for multi-key.
 ///
@@ -44,6 +50,8 @@ pub enum AnyPublicKeyVariant {
     FederatedKeyless = 4,
     /// SLH-DSA-SHA2-128s (post-quantum) public key.
     SlhDsaSha2_128s = 5,
+    /// ML-DSA-44 (FIPS 204, post-quantum) public key.
+    MlDsa44 = 6,
 }
 
 impl AnyPublicKeyVariant {
@@ -51,7 +59,7 @@ impl AnyPublicKeyVariant {
     ///
     /// # Errors
     ///
-    /// Returns [`AptosError::InvalidPublicKey`] if the byte value is not a valid variant (0-5).
+    /// Returns [`AptosError::InvalidPublicKey`] if the byte value is not a valid variant (0-6).
     pub fn from_byte(byte: u8) -> AptosResult<Self> {
         match byte {
             0 => Ok(Self::Ed25519),
@@ -60,6 +68,7 @@ impl AnyPublicKeyVariant {
             3 => Ok(Self::Keyless),
             4 => Ok(Self::FederatedKeyless),
             5 => Ok(Self::SlhDsaSha2_128s),
+            6 => Ok(Self::MlDsa44),
             _ => Err(AptosError::InvalidPublicKey(format!(
                 "unknown public key variant: {byte}"
             ))),
@@ -77,9 +86,10 @@ impl AnyPublicKeyVariant {
 /// These indices match the on-chain `AnySignature` enum, which is a
 /// **different** enum from `AnyPublicKey`: variant 2 is `WebAuthn` (the SDK
 /// uses the `Secp256r1` name for the bare-signature shape it has historically
-/// carried under that tag), and SLH-DSA-SHA2-128s is variant **4** here while
-/// it is variant **5** in [`AnyPublicKeyVariant`]. Keeping the two enums
-/// distinct is what makes the SLH-DSA wire format representable.
+/// carried under that tag), SLH-DSA-SHA2-128s is variant **4** here while it is
+/// variant **5** in [`AnyPublicKeyVariant`], and ML-DSA-44 is variant **5**
+/// here while it is variant **6** in [`AnyPublicKeyVariant`]. Keeping the two
+/// enums distinct is what makes the post-quantum wire formats representable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 #[repr(u8)]
@@ -94,6 +104,8 @@ pub enum AnySignatureVariant {
     Keyless = 3,
     /// SLH-DSA-SHA2-128s (post-quantum) signature.
     SlhDsaSha2_128s = 4,
+    /// ML-DSA-44 (FIPS 204, post-quantum) signature.
+    MlDsa44 = 5,
 }
 
 impl AnySignatureVariant {
@@ -101,7 +113,7 @@ impl AnySignatureVariant {
     ///
     /// # Errors
     ///
-    /// Returns [`AptosError::InvalidSignature`] if the byte value is not a valid variant (0-4).
+    /// Returns [`AptosError::InvalidSignature`] if the byte value is not a valid variant (0-5).
     pub fn from_byte(byte: u8) -> AptosResult<Self> {
         match byte {
             0 => Ok(Self::Ed25519),
@@ -109,6 +121,7 @@ impl AnySignatureVariant {
             2 => Ok(Self::Secp256r1),
             3 => Ok(Self::Keyless),
             4 => Ok(Self::SlhDsaSha2_128s),
+            5 => Ok(Self::MlDsa44),
             _ => Err(AptosError::InvalidSignature(format!(
                 "unknown signature variant: {byte}"
             ))),
@@ -131,6 +144,7 @@ impl AnySignatureVariant {
             Self::Secp256r1 => AnyPublicKeyVariant::Secp256r1,
             Self::Keyless => AnyPublicKeyVariant::Keyless,
             Self::SlhDsaSha2_128s => AnyPublicKeyVariant::SlhDsaSha2_128s,
+            Self::MlDsa44 => AnyPublicKeyVariant::MlDsa44,
         }
     }
 }
@@ -188,6 +202,15 @@ impl AnyPublicKey {
         Self {
             variant: AnyPublicKeyVariant::SlhDsaSha2_128s,
             bytes: public_key.to_bytes().to_vec(),
+        }
+    }
+
+    /// Creates an ML-DSA-44 public key (1,312 raw bytes).
+    #[cfg(feature = "ml-dsa-44")]
+    pub fn ml_dsa_44(public_key: &crate::crypto::MlDsa44PublicKey) -> Self {
+        Self {
+            variant: AnyPublicKeyVariant::MlDsa44,
+            bytes: public_key.to_bytes(),
         }
     }
 
@@ -290,6 +313,12 @@ impl AnyPublicKey {
                 let sig = crate::crypto::SlhDsaSha2128sSignature::from_bytes(&signature.bytes)?;
                 pk.verify(message, &sig)
             }
+            #[cfg(feature = "ml-dsa-44")]
+            AnyPublicKeyVariant::MlDsa44 => {
+                let pk = crate::crypto::MlDsa44PublicKey::from_bytes(&self.bytes)?;
+                let sig = crate::crypto::MlDsa44Signature::from_bytes(&signature.bytes)?;
+                pk.verify(message, &sig)
+            }
             #[allow(unreachable_patterns)]
             _ => Err(AptosError::InvalidPublicKey(format!(
                 "verification not supported for variant {:?}",
@@ -368,6 +397,15 @@ impl AnySignature {
     pub fn slh_dsa_sha2_128s(signature: &crate::crypto::SlhDsaSha2128sSignature) -> Self {
         Self {
             variant: AnySignatureVariant::SlhDsaSha2_128s,
+            bytes: signature.to_bytes(),
+        }
+    }
+
+    /// Creates an ML-DSA-44 signature (2,420 raw bytes).
+    #[cfg(feature = "ml-dsa-44")]
+    pub fn ml_dsa_44(signature: &crate::crypto::MlDsa44Signature) -> Self {
+        Self {
+            variant: AnySignatureVariant::MlDsa44,
             bytes: signature.to_bytes(),
         }
     }
@@ -557,15 +595,24 @@ impl MultiKeyPublicKey {
             )));
         }
         for (index, pk) in public_keys.iter().enumerate() {
-            // The chain deserializes `AnyPublicKey::SlhDsa_Sha2_128s` with an
-            // exact 32-byte length check, so a wrong-length key would make the
-            // whole MultiKey (and its address) unusable on-chain.
+            // The chain deserializes post-quantum `AnyPublicKey` variants with
+            // exact length checks, so a wrong-length key would make the whole
+            // MultiKey (and its address) unusable on-chain.
             if pk.variant == AnyPublicKeyVariant::SlhDsaSha2_128s
                 && pk.bytes.len() != SLH_DSA_SHA2_128S_PUBLIC_KEY_LEN
             {
                 return Err(AptosError::InvalidPublicKey(format!(
                     "SLH-DSA-SHA2-128s public key at index {index} must be \
                      {SLH_DSA_SHA2_128S_PUBLIC_KEY_LEN} bytes, got {}",
+                    pk.bytes.len()
+                )));
+            }
+            if pk.variant == AnyPublicKeyVariant::MlDsa44
+                && pk.bytes.len() != ML_DSA_44_PUBLIC_KEY_LEN
+            {
+                return Err(AptosError::InvalidPublicKey(format!(
+                    "ML-DSA-44 public key at index {index} must be \
+                     {ML_DSA_44_PUBLIC_KEY_LEN} bytes, got {}",
                     pk.bytes.len()
                 )));
             }
@@ -601,8 +648,12 @@ impl MultiKeyPublicKey {
     /// Format: `num_keys` || `pk1_bcs` || `pk2_bcs` || ... || threshold
     #[allow(clippy::cast_possible_truncation)] // public_keys.len() <= MAX_NUM_OF_KEYS (32)
     pub fn to_bytes(&self) -> Vec<u8> {
-        // Pre-allocate: 1 byte num_keys + estimated key size (avg ~35 bytes per key) + 1 byte threshold
-        let estimated_size = 2 + self.public_keys.len() * 36;
+        // Pre-allocate: 1 byte num_keys + each key's BCS bytes + 1 byte threshold
+        let estimated_size: usize = 2 + self
+            .public_keys
+            .iter()
+            .map(|pk| 3 + pk.bytes.len())
+            .sum::<usize>();
         let mut bytes = Vec::with_capacity(estimated_size);
 
         // Number of keys (1 byte, validated in new())
@@ -632,9 +683,9 @@ impl MultiKeyPublicKey {
     /// - The threshold is invalid
     /// - Trailing bytes follow the threshold
     pub fn from_bytes(bytes: &[u8]) -> AptosResult<Self> {
-        // SECURITY: Limit individual key size to prevent DoS via large allocations
-        // Largest supported key is uncompressed secp256k1/secp256r1 at 65 bytes
-        const MAX_KEY_SIZE: usize = 128;
+        // SECURITY: Limit individual key size to prevent DoS via large allocations.
+        // Largest supported key is ML-DSA-44 at 1,312 bytes.
+        const MAX_KEY_SIZE: usize = ML_DSA_44_PUBLIC_KEY_LEN;
 
         if bytes.is_empty() {
             return Err(AptosError::InvalidPublicKey("empty bytes".into()));
@@ -1027,6 +1078,12 @@ impl MultiKeySignature {
                      bytes, got {len}"
                 )));
             }
+            if variant == AnySignatureVariant::MlDsa44 && len != ML_DSA_44_SIGNATURE_LEN {
+                return Err(AptosError::InvalidSignature(format!(
+                    "ML-DSA-44 signature must be {ML_DSA_44_SIGNATURE_LEN} \
+                     bytes, got {len}"
+                )));
+            }
 
             let sig_end = offset + len;
             if sig_end > bytes.len() {
@@ -1145,7 +1202,11 @@ mod tests {
             AnyPublicKeyVariant::from_byte(5).unwrap(),
             AnyPublicKeyVariant::SlhDsaSha2_128s
         );
-        assert!(AnyPublicKeyVariant::from_byte(6).is_err());
+        assert_eq!(
+            AnyPublicKeyVariant::from_byte(6).unwrap(),
+            AnyPublicKeyVariant::MlDsa44
+        );
+        assert!(AnyPublicKeyVariant::from_byte(7).is_err());
         assert!(AnyPublicKeyVariant::from_byte(255).is_err());
     }
 
@@ -1157,13 +1218,24 @@ mod tests {
         assert_eq!(AnyPublicKeyVariant::Keyless.as_byte(), 3);
         assert_eq!(AnyPublicKeyVariant::FederatedKeyless.as_byte(), 4);
         assert_eq!(AnyPublicKeyVariant::SlhDsaSha2_128s.as_byte(), 5);
-        // AnySignature is a different on-chain enum: SLH-DSA is variant 4 there.
+        assert_eq!(AnyPublicKeyVariant::MlDsa44.as_byte(), 6);
+        // AnySignature is a different on-chain enum: SLH-DSA is variant 4 and
+        // ML-DSA-44 is variant 5 there.
         assert_eq!(AnySignatureVariant::SlhDsaSha2_128s.as_byte(), 4);
         assert_eq!(
             AnySignatureVariant::SlhDsaSha2_128s.public_key_variant(),
             AnyPublicKeyVariant::SlhDsaSha2_128s
         );
-        assert!(AnySignatureVariant::from_byte(5).is_err());
+        assert_eq!(
+            AnySignatureVariant::from_byte(5).unwrap(),
+            AnySignatureVariant::MlDsa44
+        );
+        assert_eq!(AnySignatureVariant::MlDsa44.as_byte(), 5);
+        assert_eq!(
+            AnySignatureVariant::MlDsa44.public_key_variant(),
+            AnyPublicKeyVariant::MlDsa44
+        );
+        assert!(AnySignatureVariant::from_byte(6).is_err());
     }
 
     #[test]
@@ -1884,9 +1956,9 @@ mod tests {
 
     #[test]
     fn test_multi_key_public_key_from_bytes_key_too_large() {
-        // ULEB128(200) exceeds the 128-byte MAX_KEY_SIZE cap.
+        // ULEB128(1313) exceeds the 1,312-byte MAX_KEY_SIZE cap.
         let mut wire = vec![1u8, 0u8];
-        wire.extend(uleb128_encode(200));
+        wire.extend(uleb128_encode(ML_DSA_44_PUBLIC_KEY_LEN + 1));
         let err = MultiKeyPublicKey::from_bytes(&wire).unwrap_err();
         assert!(err.to_string().contains("exceeds maximum"));
     }
@@ -2087,6 +2159,139 @@ mod tests {
 
         let restored_pk = MultiKeyPublicKey::from_bytes(&multi_pk.to_bytes()).unwrap();
         assert_eq!(restored_pk.to_bytes(), multi_pk.to_bytes());
+    }
+
+    // ---- ML-DSA-44 (post-quantum) ----
+
+    #[test]
+    #[cfg(feature = "ml-dsa-44")]
+    fn test_ml_dsa_44_any_key_bcs_variant_indices_diverge() {
+        let f = crate::crypto::ml_dsa_44::test_support::fixture();
+        let pk = AnyPublicKey::ml_dsa_44(&f.public_key);
+        let pk_bcs = pk.to_bcs_bytes();
+        assert_eq!(pk_bcs[0], 6, "AnyPublicKey::MlDsa44 variant");
+        assert_eq!(&pk_bcs[1..3], &[0xA0, 0x0A], "ULEB128(1312)");
+        assert_eq!(AnyPublicKey::from_bcs_bytes(&pk_bcs).unwrap(), pk);
+
+        let sig = AnySignature::ml_dsa_44(&f.signature);
+        let sig_bcs = sig.to_bcs_bytes();
+        assert_eq!(sig_bcs[0], 5, "AnySignature::MlDsa44 variant");
+        assert_eq!(&sig_bcs[1..3], &[0xF4, 0x12], "ULEB128(2420)");
+        assert_eq!(AnySignature::from_bcs_bytes(&sig_bcs).unwrap(), sig);
+    }
+
+    #[test]
+    #[cfg(feature = "ml-dsa-44")]
+    fn test_ml_dsa_44_any_public_key_verify() {
+        let f = crate::crypto::ml_dsa_44::test_support::fixture();
+        let pk = AnyPublicKey::ml_dsa_44(&f.public_key);
+        let sig = AnySignature::ml_dsa_44(&f.signature);
+        assert!(
+            pk.verify(crate::crypto::ml_dsa_44::test_support::MESSAGE, &sig)
+                .is_ok()
+        );
+        assert!(pk.verify(b"wrong", &sig).is_err());
+    }
+
+    #[test]
+    #[cfg(all(feature = "ml-dsa-44", feature = "ed25519"))]
+    fn test_multi_key_mixed_with_ml_dsa_44_sign_verify_and_roundtrip() {
+        use crate::crypto::Ed25519PrivateKey;
+
+        let ed = Ed25519PrivateKey::generate();
+        let f = crate::crypto::ml_dsa_44::test_support::fixture();
+        let multi_pk = MultiKeyPublicKey::new(
+            vec![
+                AnyPublicKey::ed25519(&ed.public_key()),
+                AnyPublicKey::ml_dsa_44(&f.public_key),
+            ],
+            2,
+        )
+        .unwrap();
+
+        let message = crate::crypto::ml_dsa_44::test_support::MESSAGE;
+        let multi_sig = MultiKeySignature::new(vec![
+            (0, AnySignature::ed25519(&ed.sign(message))),
+            (1, AnySignature::ml_dsa_44(&f.signature)),
+        ])
+        .unwrap();
+        assert!(multi_pk.verify(message, &multi_sig).is_ok());
+        assert!(multi_pk.verify(b"wrong", &multi_sig).is_err());
+
+        // BCS roundtrip must survive the 1,312-byte PK and 2,420-byte signature.
+        let restored = MultiKeySignature::from_bytes(&multi_sig.to_bytes()).unwrap();
+        assert_eq!(restored, multi_sig);
+
+        let restored_pk = MultiKeyPublicKey::from_bytes(&multi_pk.to_bytes()).unwrap();
+        assert_eq!(restored_pk.to_bytes(), multi_pk.to_bytes());
+    }
+
+    #[test]
+    fn test_multi_key_rejects_wrong_length_ml_dsa_44_public_key() {
+        for len in [1311usize, 1313] {
+            let keys = vec![
+                AnyPublicKey::new(AnyPublicKeyVariant::Ed25519, vec![1u8; 32]),
+                AnyPublicKey::new(AnyPublicKeyVariant::MlDsa44, vec![2u8; len]),
+            ];
+            let err = MultiKeyPublicKey::new(keys, 1).unwrap_err();
+            assert!(err.to_string().contains("ML-DSA-44"), "{err}");
+
+            // Same via the wire parser: [n=1][variant 6][ULEB128(len)][len bytes][t=1].
+            let mut bytes = vec![1, 6];
+            bytes.extend(uleb128_encode(len));
+            bytes.extend(std::iter::repeat_n(2u8, len));
+            bytes.push(1);
+            assert!(MultiKeyPublicKey::from_bytes(&bytes).is_err());
+        }
+        // The exact 1,312-byte length is accepted.
+        let ok = vec![AnyPublicKey::new(
+            AnyPublicKeyVariant::MlDsa44,
+            vec![2u8; ML_DSA_44_PUBLIC_KEY_LEN],
+        )];
+        let mk = MultiKeyPublicKey::new(ok, 1).unwrap();
+        assert_eq!(
+            MultiKeyPublicKey::from_bytes(&mk.to_bytes())
+                .unwrap()
+                .to_bytes(),
+            mk.to_bytes()
+        );
+    }
+
+    #[test]
+    fn test_multi_key_signature_from_bytes_rejects_wrong_length_ml_dsa_44_signature() {
+        for len in [64usize, 2419, 2421] {
+            let mut bytes = vec![1, 5];
+            bytes.extend(uleb128_encode(len));
+            bytes.extend(std::iter::repeat_n(0u8, len));
+            bytes.extend([1, 0x80]);
+            let err = MultiKeySignature::from_bytes(&bytes).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("ML-DSA-44 signature must be 2420 bytes"),
+                "len {len}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_cross_variant_signature_rejected_for_ml_dsa_44_key() {
+        let ml_pk = AnyPublicKey::new(AnyPublicKeyVariant::MlDsa44, vec![2u8; 1312]);
+        let ed_sig = AnySignature::new(AnySignatureVariant::Ed25519, vec![0u8; 64]);
+        let err = ml_pk.verify(b"msg", &ed_sig).unwrap_err();
+        assert!(err.to_string().contains("doesn't match"), "{err}");
+
+        let slh_sig = AnySignature::new(AnySignatureVariant::SlhDsaSha2_128s, vec![0u8; 7856]);
+        let err = ml_pk.verify(b"msg", &slh_sig).unwrap_err();
+        assert!(err.to_string().contains("doesn't match"), "{err}");
+
+        let ed_pk = AnyPublicKey::new(AnyPublicKeyVariant::Ed25519, vec![1u8; 32]);
+        let ml_sig = AnySignature::new(AnySignatureVariant::MlDsa44, vec![0u8; 2420]);
+        let err = ed_pk.verify(b"msg", &ml_sig).unwrap_err();
+        assert!(err.to_string().contains("doesn't match"), "{err}");
+
+        let multi_pk = MultiKeyPublicKey::new(vec![ml_pk], 1).unwrap();
+        let multi_sig = MultiKeySignature::new(vec![(0, ed_sig)]).unwrap();
+        assert!(multi_pk.verify(b"msg", &multi_sig).is_err());
     }
 
     // ---- Strict (chain-BCS-matching) parsing ----

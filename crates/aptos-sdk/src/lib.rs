@@ -38,6 +38,7 @@
 //! | `ed25519` | Yes | Ed25519 signature scheme |
 //! | `secp256k1` | Yes | Secp256k1 ECDSA signatures |
 //! | `secp256r1` | Yes | Secp256r1 (P-256) ECDSA signatures |
+//! | `ml-dsa-44` | Yes | FIPS 204 ML-DSA-44 post-quantum signatures |
 //! | `mnemonic` | Yes | BIP-39 mnemonic phrase support for key derivation |
 //! | `indexer` | Yes | GraphQL indexer client |
 //! | `faucet` | Yes | Faucet integration for testnets |

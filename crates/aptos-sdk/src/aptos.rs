@@ -1411,6 +1411,15 @@ fn zero_any_signature_for_variant(variant: u8) -> Option<Vec<u8>> {
             out.extend(std::iter::repeat_n(0u8, 7856));
             Some(out)
         }
+        // AnyPublicKey::MlDsa44 (6) pairs with
+        // AnySignature::MlDsa44 (5) and a 2,420-byte zero payload.
+        6 => {
+            let mut out = Vec::with_capacity(1 + 2 + 2420);
+            out.push(5);
+            out.extend_from_slice(&[0xF4, 0x12]); // ULEB128(2420)
+            out.extend(std::iter::repeat_n(0u8, 2420));
+            Some(out)
+        }
         _ => None,
     }
 }
@@ -2186,10 +2195,14 @@ mod tests {
     const TEST_TXN_HASH: &str =
         "0x0000000000000000000000000000000000000000000000000000000000000001";
 
-    // Only the account-signing tests (Ed25519 / SLH-DSA) exercise the full
+    // Only the account-signing tests (Ed25519 / SLH-DSA / ML-DSA-44) exercise the full
     // build flow; gate the helpers identically so no feature set sees them
     // as dead code.
-    #[cfg(any(feature = "ed25519", feature = "slh-dsa-sha2-128s"))]
+    #[cfg(any(
+        feature = "ed25519",
+        feature = "slh-dsa-sha2-128s",
+        feature = "ml-dsa-44"
+    ))]
     async fn mount_seq_number(server: &MockServer, seq: u64) {
         Mock::given(method("GET"))
             .and(path_regex(r"^/v1/accounts/0x[0-9a-f]+$"))
@@ -2201,7 +2214,11 @@ mod tests {
             .await;
     }
 
-    #[cfg(any(feature = "ed25519", feature = "slh-dsa-sha2-128s"))]
+    #[cfg(any(
+        feature = "ed25519",
+        feature = "slh-dsa-sha2-128s",
+        feature = "ml-dsa-44"
+    ))]
     async fn mount_gas_price(server: &MockServer) {
         Mock::given(method("GET"))
             .and(path("/v1/estimate_gas_price"))
@@ -2277,7 +2294,11 @@ mod tests {
 
     /// Mounts every endpoint required for `build_transaction` on a custom
     /// (chain-id 0) network: sequence number, gas price, and ledger info.
-    #[cfg(any(feature = "ed25519", feature = "slh-dsa-sha2-128s"))]
+    #[cfg(any(
+        feature = "ed25519",
+        feature = "slh-dsa-sha2-128s",
+        feature = "ml-dsa-44"
+    ))]
     async fn mount_build_flow(server: &MockServer, seq: u64, chain_id: u8) {
         mount_seq_number(server, seq).await;
         mount_gas_price(server).await;
@@ -2618,6 +2639,134 @@ mod tests {
         }
 
         // The offline builder shortcut is likewise scheme-agnostic.
+        let signed = TransactionBuilder::new()
+            .sender(account.address())
+            .sequence_number(0)
+            .payload(payload)
+            .chain_id(ChainId::new(4))
+            .build_and_sign(&account)
+            .unwrap();
+        signed.verify_signature().unwrap();
+    }
+
+    // Gated on `ml-dsa-44` only (not `ed25519`): proves simulation works in an
+    // ML-DSA-44-only build (`--no-default-features --features ml-dsa-44`).
+    #[cfg(feature = "ml-dsa-44")]
+    #[tokio::test]
+    async fn test_simulate_with_ml_dsa_44_account_includes_signature_placeholder() {
+        use crate::account::Account as _;
+        use crate::transaction::authenticator::{AccountAuthenticator, TransactionAuthenticator};
+
+        let server = MockServer::start().await;
+        mount_build_flow(&server, 0, 4).await;
+        mount_simulate(&server).await;
+
+        let aptos = create_mock_aptos(&server);
+        let account = crate::account::MlDsa44Account::from_private_key(
+            crate::crypto::ml_dsa_44::test_support::fixture()
+                .private_key
+                .clone(),
+        );
+        let payload = crate::transaction::EntryFunction::apt_transfer(AccountAddress::ONE, 1000)
+            .unwrap()
+            .into();
+
+        let result = aptos.simulate(&account, payload).await.unwrap();
+        assert!(result.success());
+
+        let requests = server.received_requests().await.unwrap();
+        let sim_req = requests
+            .iter()
+            .find(|r| r.url.path() == "/v1/transactions/simulate")
+            .expect("expected POST /v1/transactions/simulate");
+
+        let mut expected_sig = Vec::with_capacity(1 + 2 + 2420);
+        expected_sig.push(5);
+        expected_sig.extend_from_slice(&[0xF4, 0x12]);
+        expected_sig.extend(std::iter::repeat_n(0u8, 2420));
+
+        let expected_auth = TransactionAuthenticator::single_sender(
+            AccountAuthenticator::single_key(account.public_key_bytes(), expected_sig.clone()),
+        );
+        let expected_auth_bytes = aptos_bcs::to_bytes(&expected_auth).unwrap();
+        // Exact wire layout: SingleSender(4) || SingleKey(2) || AnyPublicKey(1315) || AnySignature(2423).
+        assert_eq!(expected_auth_bytes.len(), 2 + 1315 + 1 + 2 + 2420);
+        assert_eq!(&expected_auth_bytes[..2], &[4, 2]);
+        assert_eq!(
+            &expected_auth_bytes[2..1317],
+            account.public_key_bytes().as_slice()
+        );
+        assert_eq!(&expected_auth_bytes[1317..], expected_sig.as_slice());
+
+        assert!(
+            sim_req.body.len() > 2420 + 1312,
+            "simulate request body ({} bytes) must carry the 1,312-byte PK and 2,420-byte ML-DSA-44 signature placeholder",
+            sim_req.body.len()
+        );
+        assert!(
+            sim_req.body.ends_with(&expected_auth_bytes),
+            "simulate request body must end with SingleSender(SingleKey(pk, zeroed 2,420-byte ML-DSA-44 sig))"
+        );
+    }
+
+    // Gated on `ml-dsa-44` only (not `ed25519`): proves key-type-agnostic
+    // signing/submission helpers work in an ML-DSA-44-only build
+    // (`--no-default-features --features ml-dsa-44`).
+    #[cfg(feature = "ml-dsa-44")]
+    #[tokio::test]
+    async fn test_submit_helpers_with_ml_dsa_44_account_without_ed25519() {
+        let server = MockServer::start().await;
+        mount_build_flow(&server, 0, 4).await;
+        mount_submit(&server).await;
+        mount_wait(&server).await;
+
+        let aptos = create_mock_aptos(&server);
+        let account = crate::account::MlDsa44Account::from_private_key(
+            crate::crypto::ml_dsa_44::test_support::fixture()
+                .private_key
+                .clone(),
+        );
+        let payload: TransactionPayload =
+            crate::transaction::EntryFunction::apt_transfer(AccountAddress::ONE, 1000)
+                .unwrap()
+                .into();
+
+        let pending = aptos
+            .sign_and_submit(&account, payload.clone())
+            .await
+            .unwrap();
+        assert_eq!(pending.into_inner().hash().to_string(), TEST_TXN_HASH);
+
+        let response = aptos
+            .transfer_apt(&account, AccountAddress::ONE, 1000)
+            .await
+            .unwrap();
+        assert_eq!(
+            response
+                .into_inner()
+                .get("success")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+
+        let results = aptos
+            .submit_batch(&account, vec![payload.clone()])
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+
+        let requests = server.received_requests().await.unwrap();
+        let submits: Vec<_> = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/v1/transactions")
+            .collect();
+        assert_eq!(submits.len(), 3);
+        for req in submits {
+            let signed: SignedTransaction = aptos_bcs::from_bytes(&req.body).unwrap();
+            assert_eq!(signed.sender(), account.address());
+            signed.verify_signature().unwrap();
+        }
+
         let signed = TransactionBuilder::new()
             .sender(account.address())
             .sequence_number(0)

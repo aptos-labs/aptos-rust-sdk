@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [unreleased]
 
+### Added
+- FIPS 204 ML-DSA-44 post-quantum signature support behind the `ml-dsa-44`
+  feature (enabled in `default` and `full`), matching `aptos-core`'s wire
+  format (`AnyPublicKey::MlDsa44 = 6`, `AnySignature::MlDsa44 = 5`, 32-byte
+  seed private key, 1,312-byte public key, 2,420-byte signature, AIP-80
+  `ml-dsa-44-{priv,pub,sig}-` prefixes):
+  - `MlDsa44PrivateKey`, `MlDsa44PublicKey`, `MlDsa44Signature`,
+    `MlDsa44Account` (SingleKey), `AnyAccount::MlDsa44`, and
+    `AnyPrivateKey::MlDsa44` inside `MultiKeyAccount`.
+  - Hedged (randomized) FIPS 204 signing with empty context (`b""`) via OS
+    CSPRNG (`RandomizedSigner::sign_with_rng`), zeroed 2,420-byte simulation
+    signature placeholder in `Aptos::simulate` and
+    `AccountAuthenticator::for_simulate_endpoint`, strict BCS length
+    validation, and 64 KiB `MultiKeyAccount` transaction size guard (17-of-17
+    ML-DSA-44 fits; 18-of-18 is rejected).
+  - SLIP-0010 / BIP-44 HD key derivation (`ML_DSA_44_SLIP0010_SEED = "ML-DSA-44 seed"`,
+    `DerivationPath::aptos_ml_dsa_44`, `Mnemonic::derive_ml_dsa_44_key`,
+    `Mnemonic::derive_ml_dsa_44_key_at_path`, `MlDsa44Account::from_mnemonic`,
+    and `MlDsa44Account::from_mnemonic_with_path`, enforcing strict 5-segment
+    hardened `m/44'/637'/a'/c'/i'` paths).
+
 ### Fixed
 - Decoding a `SingleKey` (or `MultiKey`) `AccountAuthenticator` from BCS now
   enforces aptos-core's exact key/signature lengths: Ed25519 32 / 64 bytes,
