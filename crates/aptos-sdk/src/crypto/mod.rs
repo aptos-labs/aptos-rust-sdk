@@ -7,7 +7,8 @@
 //!
 //! - `ed25519` (default): Ed25519 signatures
 //! - `secp256k1` (default): Secp256k1 ECDSA signatures
-//! - `secp256r1`: Secp256r1 (P-256) ECDSA signatures
+//! - `secp256r1` (default): Secp256r1 (P-256) ECDSA signatures
+//! - `ml-dsa-44` (default): ML-DSA-44 (FIPS 204) post-quantum signatures
 //! - `bls`: BLS12-381 signatures
 //! - `slh-dsa-sha2-128s`: SLH-DSA-SHA2-128s post-quantum signatures (opt-in)
 //!
@@ -67,6 +68,8 @@ mod traits;
 mod bls12381;
 #[cfg(feature = "ed25519")]
 mod ed25519;
+#[cfg(feature = "ml-dsa-44")]
+pub(crate) mod ml_dsa_44;
 #[cfg(feature = "ed25519")]
 mod multi_ed25519;
 pub(crate) mod multi_key;
@@ -109,6 +112,13 @@ pub use slh_dsa_sha2_128s::{
     SLH_DSA_SHA2_128S_PRIVATE_KEY_LENGTH, SLH_DSA_SHA2_128S_PUBLIC_KEY_LENGTH,
     SLH_DSA_SHA2_128S_SIGNATURE_LENGTH, SLH_DSA_SHA2_128S_SLIP0010_SEED, SlhDsaSha2128sPrivateKey,
     SlhDsaSha2128sPublicKey, SlhDsaSha2128sSignature,
+};
+
+// Re-export ML-DSA-44 (post-quantum) types
+#[cfg(feature = "ml-dsa-44")]
+pub use ml_dsa_44::{
+    ML_DSA_44_PRIVATE_KEY_LENGTH, ML_DSA_44_PUBLIC_KEY_LENGTH, ML_DSA_44_SIGNATURE_LENGTH,
+    ML_DSA_44_SLIP0010_SEED, MlDsa44PrivateKey, MlDsa44PublicKey, MlDsa44Signature,
 };
 
 // Re-export Secp256k1 types

@@ -140,7 +140,8 @@ pub trait Account: Send + Sync {
 /// [`Secp256r1Account`](super::Secp256r1Account), or
 /// [`WebAuthnAccount`](super::WebAuthnAccount). The
 /// [`SlhDsaSha2128s`](AnyAccount::SlhDsaSha2128s) variant is present only
-/// with the `slh-dsa-sha2-128s` feature.
+/// with the `slh-dsa-sha2-128s` feature, and [`MlDsa44`](AnyAccount::MlDsa44)
+/// is present with the `ml-dsa-44` feature (enabled by default).
 // `Ed25519Account` (~448 bytes, dominated by `ed25519_dalek::SigningKey`'s
 // cached expanded key) is roughly the same size as `Secp256k1Account`, so the
 // enum is balanced in the default and `full` builds. Only when `ed25519` is
@@ -168,6 +169,9 @@ pub enum AnyAccount {
     /// An SLH-DSA-SHA2-128s (post-quantum) account.
     #[cfg(feature = "slh-dsa-sha2-128s")]
     SlhDsaSha2128s(super::SlhDsaSha2128sAccount),
+    /// An ML-DSA-44 (FIPS 204, post-quantum) account.
+    #[cfg(feature = "ml-dsa-44")]
+    MlDsa44(super::MlDsa44Account),
 }
 
 impl Account for AnyAccount {
@@ -182,6 +186,8 @@ impl Account for AnyAccount {
             AnyAccount::Secp256k1(account) => account.address(),
             #[cfg(feature = "slh-dsa-sha2-128s")]
             AnyAccount::SlhDsaSha2128s(account) => account.address(),
+            #[cfg(feature = "ml-dsa-44")]
+            AnyAccount::MlDsa44(account) => account.address(),
         }
     }
 
@@ -196,6 +202,8 @@ impl Account for AnyAccount {
             AnyAccount::Secp256k1(account) => account.authentication_key(),
             #[cfg(feature = "slh-dsa-sha2-128s")]
             AnyAccount::SlhDsaSha2128s(account) => account.authentication_key(),
+            #[cfg(feature = "ml-dsa-44")]
+            AnyAccount::MlDsa44(account) => account.authentication_key(),
         }
     }
 
@@ -210,6 +218,8 @@ impl Account for AnyAccount {
             AnyAccount::Secp256k1(account) => Account::sign(account, message),
             #[cfg(feature = "slh-dsa-sha2-128s")]
             AnyAccount::SlhDsaSha2128s(account) => Account::sign(account, message),
+            #[cfg(feature = "ml-dsa-44")]
+            AnyAccount::MlDsa44(account) => Account::sign(account, message),
         }
     }
 
@@ -224,6 +234,8 @@ impl Account for AnyAccount {
             AnyAccount::Secp256k1(account) => account.public_key_bytes(),
             #[cfg(feature = "slh-dsa-sha2-128s")]
             AnyAccount::SlhDsaSha2128s(account) => account.public_key_bytes(),
+            #[cfg(feature = "ml-dsa-44")]
+            AnyAccount::MlDsa44(account) => account.public_key_bytes(),
         }
     }
 
@@ -238,6 +250,8 @@ impl Account for AnyAccount {
             AnyAccount::Secp256k1(account) => account.signature_scheme(),
             #[cfg(feature = "slh-dsa-sha2-128s")]
             AnyAccount::SlhDsaSha2128s(account) => account.signature_scheme(),
+            #[cfg(feature = "ml-dsa-44")]
+            AnyAccount::MlDsa44(account) => account.signature_scheme(),
         }
     }
 }
@@ -267,6 +281,13 @@ impl From<super::Secp256k1Account> for AnyAccount {
 impl From<super::SlhDsaSha2128sAccount> for AnyAccount {
     fn from(account: super::SlhDsaSha2128sAccount) -> Self {
         AnyAccount::SlhDsaSha2128s(account)
+    }
+}
+
+#[cfg(feature = "ml-dsa-44")]
+impl From<super::MlDsa44Account> for AnyAccount {
+    fn from(account: super::MlDsa44Account) -> Self {
+        AnyAccount::MlDsa44(account)
     }
 }
 
@@ -496,6 +517,27 @@ mod tests {
 
         let sig = any_account.sign(b"test").unwrap();
         assert!(!sig.is_empty());
+    }
+
+    #[cfg(feature = "ml-dsa-44")]
+    #[test]
+    fn test_any_account_ml_dsa_44_trait_methods() {
+        let ml_dsa = super::super::MlDsa44Account::generate();
+        let address = ml_dsa.address();
+        let auth_key = ml_dsa.authentication_key();
+        let any_account: AnyAccount = ml_dsa.into();
+
+        assert!(matches!(any_account, AnyAccount::MlDsa44(_)));
+        assert_eq!(any_account.address(), address);
+        assert_eq!(any_account.authentication_key(), auth_key);
+        assert_eq!(any_account.public_key_bytes().len(), 1 + 2 + 1312);
+        assert_eq!(
+            any_account.signature_scheme(),
+            crate::crypto::SINGLE_KEY_SCHEME
+        );
+
+        let sig = any_account.sign(b"test message").unwrap();
+        assert_eq!(sig.len(), 1 + 2 + 2420);
     }
 
     #[test]

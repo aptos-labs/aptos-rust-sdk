@@ -20,6 +20,8 @@
 //! - [`MultiKeyAccount`] - M-of-N multi-signature account with mixed key types
 //! - [`SlhDsaSha2128sAccount`] - Single-key SLH-DSA-SHA2-128s post-quantum
 //!   account (requires `slh-dsa-sha2-128s` feature)
+//! - [`MlDsa44Account`] - Single-key ML-DSA-44 (FIPS 204) post-quantum account
+//!   (requires `ml-dsa-44` feature, enabled by default)
 //!
 //! # Ed25519 example
 //!
@@ -38,6 +40,8 @@
 mod account;
 #[cfg(feature = "ed25519")]
 mod ed25519;
+#[cfg(feature = "ml-dsa-44")]
+mod ml_dsa_44;
 #[cfg(feature = "mnemonic")]
 mod mnemonic;
 #[cfg(feature = "ed25519")]
@@ -56,6 +60,8 @@ mod webauthn;
 pub use account::{Account, AnyAccount, AuthenticationKey};
 #[cfg(feature = "ed25519")]
 pub use ed25519::{Ed25519Account, Ed25519SingleKeyAccount};
+#[cfg(feature = "ml-dsa-44")]
+pub use ml_dsa_44::MlDsa44Account;
 #[cfg(feature = "mnemonic")]
 pub use mnemonic::{DerivationPath, Mnemonic, PathComponent};
 #[cfg(feature = "ed25519")]

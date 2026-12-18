@@ -192,6 +192,20 @@ impl DerivationPath {
         Self::aptos_ed25519(address_index)
     }
 
+    /// Builds the canonical Aptos ML-DSA-44 derivation path
+    /// `m/44'/637'/0'/0'/{address_index}'`.
+    ///
+    /// All five components are hardened: ML-DSA has no key homomorphism, so
+    /// non-hardened derivation is impossible.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AptosError::KeyDerivation`] if `address_index >= 2^31`.
+    #[cfg(feature = "ml-dsa-44")]
+    pub fn aptos_ml_dsa_44(address_index: u32) -> AptosResult<Self> {
+        Self::aptos_ed25519(address_index)
+    }
+
     /// Parses a derivation path of the form `m/44'/637'/0'/0'/0'`.
     ///
     /// Apostrophes (`'`) and lowercase `h` are accepted as hardened markers.
@@ -533,6 +547,88 @@ impl Mnemonic {
             &*seed, &encoded,
         ))
     }
+
+    /// Derives an ML-DSA-44 private key using the Aptos default path
+    /// `m/44'/637'/0'/0'/{address_index}'`, where `index` selects the 5th
+    /// (address) component.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `index >= 2^31` or key derivation fails.
+    #[cfg(feature = "ml-dsa-44")]
+    pub fn derive_ml_dsa_44_key(
+        &self,
+        index: u32,
+    ) -> AptosResult<crate::crypto::MlDsa44PrivateKey> {
+        self.derive_ml_dsa_44_key_at_path(&DerivationPath::aptos_ml_dsa_44(index)?)
+    }
+
+    /// Derives an ML-DSA-44 private key at a custom Aptos path.
+    ///
+    /// Requires a 5-segment fully hardened Aptos BIP-44 path of the form
+    /// `m/44'/637'/a'/c'/i'`. ML-DSA admits no non-hardened child derivation,
+    /// and paths with a different length, purpose, or coin type are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AptosError::KeyDerivation`] if `path` is not a 5-segment
+    /// fully hardened `m/44'/637'/a'/c'/i'` path or if key derivation fails.
+    #[cfg(feature = "ml-dsa-44")]
+    pub fn derive_ml_dsa_44_key_at_path(
+        &self,
+        path: &DerivationPath,
+    ) -> AptosResult<crate::crypto::MlDsa44PrivateKey> {
+        let components = path.components();
+        if components.len() != 5
+            || !path.is_fully_hardened()
+            || components[0].index() != BIP44_PURPOSE
+            || components[1].index() != APTOS_COIN_TYPE
+        {
+            return Err(AptosError::KeyDerivation(format!(
+                "ML-DSA-44 derivation requires a 5-segment hardened Aptos BIP-44 path m/44'/637'/a'/c'/i'; got {path}"
+            )));
+        }
+        let seed = zeroize::Zeroizing::new(self.to_seed()?);
+        let encoded: Vec<u32> = components.iter().map(|c| c.encoded()).collect();
+        Ok(crate::crypto::MlDsa44PrivateKey::from_seed_and_path(
+            &*seed, &encoded,
+        ))
+    }
+}
+
+/// Strictly parses a 5-segment hardened Aptos BIP-44 derivation path matching
+/// `^m/44'/637'/[0-9]+'/[0-9]+'/[0-9]+'$` with every index `< 2^31`.
+///
+/// Rejects uppercase `M/`, `h` suffix, non-hardened segments, signed indices,
+/// wrong depth/purpose/coin type, and indices `>= 2^31`.
+#[cfg(feature = "ml-dsa-44")]
+pub(crate) fn parse_strict_aptos_hardened_path(path: &str) -> AptosResult<DerivationPath> {
+    let segments: Vec<&str> = path.split('/').collect();
+    if segments.len() != 6 || segments[0] != "m" || segments[1] != "44'" || segments[2] != "637'" {
+        return Err(AptosError::KeyDerivation(format!(
+            "ML-DSA-44 derivation requires a 5-segment hardened Aptos BIP-44 path matching m/44'/637'/a'/c'/i'; got {path}"
+        )));
+    }
+    let mut components = Vec::with_capacity(5);
+    for &seg in &segments[1..] {
+        let Some(digits) = seg.strip_suffix('\'') else {
+            return Err(AptosError::KeyDerivation(format!(
+                "ML-DSA-44 derivation requires hardened (') segments only; got '{seg}' in {path}"
+            )));
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(AptosError::KeyDerivation(format!(
+                "invalid numeric segment '{seg}' in derivation path: {path}"
+            )));
+        }
+        let index: u32 = digits.parse().map_err(|_| {
+            AptosError::KeyDerivation(format!(
+                "invalid numeric segment '{seg}' in derivation path: {path}"
+            ))
+        })?;
+        components.push(PathComponent::try_new(index, true)?);
+    }
+    Ok(DerivationPath { components })
 }
 
 /// Derives an Ed25519 key from a seed using SLIP-0010 along the given path.
@@ -1126,6 +1222,104 @@ mod tests {
         assert!(DerivationPath::from_str("m/44'/637'/+1'/0'/0'").is_err());
         assert!(DerivationPath::from_str("m/44'/637'/-1'/0'/0'").is_err());
         assert!(DerivationPath::from_str("m/44'/637'/2147483648'/0'/0'").is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "ml-dsa-44")]
+    fn test_derive_ml_dsa_44_deterministic_and_vectors() {
+        let mnemonic = Mnemonic::from_phrase(TEST_PHRASE).unwrap();
+        let key1 = mnemonic.derive_ml_dsa_44_key(0).unwrap();
+        let key2 = mnemonic.derive_ml_dsa_44_key(0).unwrap();
+        assert_eq!(key1.to_bytes(), key2.to_bytes());
+        let key3 = mnemonic.derive_ml_dsa_44_key(1).unwrap();
+        assert_ne!(key1.to_bytes(), key3.to_bytes());
+
+        // Mnemonic Vector 2 ("abandon ... about", m/44'/637'/0'/0'/0')
+        assert_eq!(
+            const_hex::encode(key1.to_bytes()),
+            "404486de6ad340c90f048b8d6fcf6ba9745acfde5fb36e02217ccbbd39341903"
+        );
+
+        // Mnemonic Vector 1 & 3 ("shoot island ...", m/44'/637'/0'/0'/0' and m/44'/637'/1'/0'/0')
+        let shoot = Mnemonic::from_phrase(
+            "shoot island position soft burden budget tooth cruel issue economy destroy above",
+        )
+        .unwrap();
+        assert_eq!(
+            const_hex::encode(shoot.derive_ml_dsa_44_key(0).unwrap().to_bytes()),
+            "2454d3a649286787b769583573cc7f309b18434f8766ce73496f252cb4fbd29f"
+        );
+        let v3_path = DerivationPath::from_str("m/44'/637'/1'/0'/0'").unwrap();
+        assert_eq!(
+            const_hex::encode(
+                shoot
+                    .derive_ml_dsa_44_key_at_path(&v3_path)
+                    .unwrap()
+                    .to_bytes()
+            ),
+            "ee1b24bc3da63f79e522f792419fcebd2a236a0c88e4800e197ef2c1a24d2666"
+        );
+
+        // Root HMAC string differs from Ed25519's and SLH-DSA's.
+        #[cfg(feature = "ed25519")]
+        {
+            let ed = mnemonic.derive_ed25519_key(0).unwrap();
+            assert_ne!(key1.to_bytes(), ed.to_bytes());
+        }
+        #[cfg(feature = "slh-dsa-sha2-128s")]
+        {
+            let slh = mnemonic.derive_slh_dsa_sha2_128s_key(0).unwrap();
+            assert_ne!(&key1.to_bytes()[..], &slh.to_bytes()[..32]);
+        }
+
+        assert_eq!(
+            DerivationPath::aptos_ml_dsa_44(5).unwrap().to_string(),
+            "m/44'/637'/0'/0'/5'"
+        );
+        assert!(DerivationPath::aptos_ml_dsa_44(0x8000_0000).is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "ml-dsa-44")]
+    fn test_derive_ml_dsa_44_enforces_aptos_five_segment_hardened_path() {
+        let mnemonic = Mnemonic::from_phrase(TEST_PHRASE).unwrap();
+
+        let valid_default = DerivationPath::from_str("m/44'/637'/0'/0'/0'").unwrap();
+        let key_default = mnemonic
+            .derive_ml_dsa_44_key_at_path(&valid_default)
+            .unwrap();
+        assert_eq!(
+            key_default.to_bytes(),
+            mnemonic.derive_ml_dsa_44_key(0).unwrap().to_bytes()
+        );
+
+        let max_index_path = DerivationPath::from_str("m/44'/637'/2147483647'/0'/0'").unwrap();
+        assert!(
+            mnemonic
+                .derive_ml_dsa_44_key_at_path(&max_index_path)
+                .is_ok()
+        );
+
+        for invalid in [
+            "m/0'",
+            "m/44'/637'/0'/0'",
+            "m/44'/637'/0'/0'/0'/0'",
+            "m/45'/637'/0'/0'/0'",
+            "m/44'/0'/0'/0'/0'",
+            "m/44'/638'/0'/0'/0'",
+            "m/44'/637'/0'/0'/0",
+            "m/44'/637'/0'/0/0'",
+            "m/44'/637'/0/0'/0'",
+            "m/44'/637/0'/0'/0'",
+            "m/44/637'/0'/0'/0'",
+        ] {
+            let path = DerivationPath::from_str(invalid).unwrap();
+            let err = mnemonic.derive_ml_dsa_44_key_at_path(&path).unwrap_err();
+            assert!(
+                matches!(err, AptosError::KeyDerivation(_)),
+                "expected KeyDerivation error for {invalid}, got {err:?}"
+            );
+        }
     }
 
     #[test]
