@@ -13,6 +13,11 @@ use crate::transaction::MAX_TRANSACTION_SIZE_IN_BYTES;
 use crate::types::AccountAddress;
 use std::fmt;
 
+/// BCS size of one classical `AnySignature` (`Ed25519`, `Secp256k1`, or bare
+/// `Secp256r1` -- also a strict lower bound on `WebAuthn` PAAR signatures):
+/// variant (1) + `ULEB128(64)` (1) + 64 signature bytes.
+const CLASSICAL_ANY_SIGNATURE_BCS_LEN: usize = 1 + 1 + 64;
+
 /// BCS size of one `AnySignature::SlhDsa_Sha2_128s`:
 /// variant (1) + `ULEB128(7856)` (2) + 7,856 signature bytes.
 const SLH_DSA_ANY_SIGNATURE_BCS_LEN: usize = 1 + 2 + 7856;
@@ -29,9 +34,12 @@ const MIN_RAW_TRANSACTION_LEN: usize = 32 + 8 + 1 + 8 + 8 + 8 + 1;
 /// `TransactionAuthenticator::SingleSender` tag + `AccountAuthenticator::MultiKey` tag.
 const MULTI_KEY_AUTHENTICATOR_TAGS_LEN: usize = 2;
 
-/// `MultiKeySignature` framing: `ULEB128(num_sigs)` (1 byte for <= 32) +
-/// `BitVec` (`ULEB128(4)` + 4 bitmap bytes).
-const MULTI_KEY_SIGNATURE_FRAMING_LEN: usize = 1 + 1 + 4;
+/// `MultiKeySignature` framing for `num_keys` registered keys:
+/// `ULEB128(num_sigs)` (1 byte for <= 32) + `BitVec` (`ULEB128(bitmap_len)` +
+/// `bitmap_len` bytes, where `bitmap_len = num_keys.div_ceil(8)`).
+fn multi_key_signature_framing_len(num_keys: usize) -> usize {
+    1 + 1 + num_keys.div_ceil(8).max(1)
+}
 
 /// Lower bound on the size of a signed transaction from this account given
 /// the multi-key public key length and the multi-key signature length.
@@ -39,35 +47,43 @@ fn min_signed_transaction_len(public_key_len: usize, signature_len: usize) -> us
     MIN_RAW_TRANSACTION_LEN + MULTI_KEY_AUTHENTICATOR_TAGS_LEN + public_key_len + signature_len
 }
 
-/// BCS size of a post-quantum `AnySignature` for the given public-key variant
-/// (0 for classical schemes so the pre-signing guard counts only large PQ
-/// signatures; the post-signing `ensure_signature_fits` check still bounds the
-/// exact serialized `MultiKeySignature`).
-fn pq_any_signature_bcs_len(variant: AnyPublicKeyVariant) -> usize {
+/// Lower bound on the BCS size of an `AnySignature` for the given public-key
+/// variant. Exact for Ed25519, Secp256k1, bare Secp256r1, ML-DSA-44, and
+/// SLH-DSA-SHA2-128s; conservative lower bound for variable-size variants
+/// (WebAuthn PAAR >= 66 bytes, Keyless >= 1 byte for the variant tag).
+fn any_signature_bcs_len(variant: AnyPublicKeyVariant) -> usize {
     match variant {
-        AnyPublicKeyVariant::SlhDsaSha2_128s => SLH_DSA_ANY_SIGNATURE_BCS_LEN,
+        AnyPublicKeyVariant::Ed25519
+        | AnyPublicKeyVariant::Secp256k1
+        | AnyPublicKeyVariant::Secp256r1 => CLASSICAL_ANY_SIGNATURE_BCS_LEN,
         AnyPublicKeyVariant::MlDsa44 => ML_DSA_44_ANY_SIGNATURE_BCS_LEN,
-        _ => 0,
+        AnyPublicKeyVariant::SlhDsaSha2_128s => SLH_DSA_ANY_SIGNATURE_BCS_LEN,
+        AnyPublicKeyVariant::Keyless | AnyPublicKeyVariant::FederatedKeyless => 1,
     }
 }
 
-/// Rejects a signing set whose post-quantum signatures (plus the serialized
-/// multi-key public key) already push every possible signed transaction past
-/// [`MAX_TRANSACTION_SIZE_IN_BYTES`].
+/// Rejects a signing set whose serialized signatures (plus the serialized
+/// multi-key public key and framing) already push every possible signed
+/// transaction past [`MAX_TRANSACTION_SIZE_IN_BYTES`].
 ///
 /// Each SLH-DSA-SHA2-128s signature is ~7.9 KB (at most 8 fit) and each
 /// ML-DSA-44 public key + signature pair is 1,315 + 2,423 = 3,738 bytes (at
-/// most 17 fit in an all-ML-DSA-44 `MultiKeyAccount`). Rejecting oversized
-/// sets upfront avoids wasting signing work on transactions the chain will
+/// most 17 fit in an all-ML-DSA-44 `MultiKeyAccount`). Classical signatures
+/// (66 bytes each) are also included so boundary mixed accounts are rejected
+/// upfront instead of wasting signing work on transactions the chain will
 /// always reject with `EXCEEDED_MAX_TRANSACTION_SIZE`.
-fn ensure_pq_signatures_fit(public_key_len: usize, pq_sig_bytes: usize) -> AptosResult<()> {
+fn ensure_signatures_fit(
+    public_key_len: usize,
+    num_keys: usize,
+    sig_bytes: usize,
+) -> AptosResult<()> {
     let lower_bound = min_signed_transaction_len(
         public_key_len,
-        MULTI_KEY_SIGNATURE_FRAMING_LEN + pq_sig_bytes,
+        multi_key_signature_framing_len(num_keys) + sig_bytes,
     );
     if lower_bound > MAX_TRANSACTION_SIZE_IN_BYTES {
         return Err(AptosError::Transaction(format!(
-            "multi-key signature would carry {pq_sig_bytes} bytes of post-quantum signatures \
+            "multi-key signature would carry at least {sig_bytes} bytes of signatures \
              (with a {public_key_len}-byte multi-key public key); any signed transaction would be \
              at least {lower_bound} bytes, exceeding the {MAX_TRANSACTION_SIZE_IN_BYTES}-byte \
              maximum transaction size"
@@ -258,8 +274,10 @@ impl MultiKeyAccount {
     /// - No private keys are provided
     /// - The threshold exceeds the number of keys
     /// - The multi-key public key creation fails (e.g., too many keys, invalid threshold)
-    /// - Every threshold-sized signing set needs more SLH-DSA-SHA2-128s
-    ///   signatures than fit in [`MAX_TRANSACTION_SIZE_IN_BYTES`] (at most 8)
+    /// - Every threshold-sized signing set (including classical and post-quantum
+    ///   signatures plus the serialized public key) exceeds
+    ///   [`MAX_TRANSACTION_SIZE_IN_BYTES`] (e.g., more than 8 SLH-DSA-SHA2-128s
+    ///   or more than 17 ML-DSA-44 keys in an all-PQ account)
     pub fn new(private_keys: Vec<AnyPrivateKey>, threshold: u8) -> AptosResult<Self> {
         if private_keys.is_empty() {
             return Err(AptosError::InvalidPrivateKey(
@@ -310,8 +328,10 @@ impl MultiKeyAccount {
     /// - The multi-key public key creation fails
     /// - A private key index is out of bounds
     /// - A private key doesn't match the public key at its index (wrong type or bytes)
-    /// - Every threshold-sized signing set needs more SLH-DSA-SHA2-128s
-    ///   signatures than fit in [`MAX_TRANSACTION_SIZE_IN_BYTES`] (at most 8)
+    /// - Every threshold-sized signing set (including classical and post-quantum
+    ///   signatures plus the serialized public key) exceeds
+    ///   [`MAX_TRANSACTION_SIZE_IN_BYTES`] (e.g., more than 8 SLH-DSA-SHA2-128s
+    ///   or more than 17 ML-DSA-44 keys in an all-PQ account)
     pub fn from_keys(
         public_keys: Vec<AnyPublicKey>,
         private_keys: Vec<(u8, AnyPrivateKey)>,
@@ -355,7 +375,7 @@ impl MultiKeyAccount {
     /// Creates a view-only multi-key account (no signing capability).
     ///
     /// Unlike [`Self::new`] / [`Self::from_keys`], this does not reject key
-    /// sets whose required SLH-DSA signatures cannot fit in a transaction, so
+    /// sets whose required signatures cannot fit in a transaction, so
     /// such accounts can still be inspected (e.g. to derive their address).
     ///
     /// # Errors
@@ -372,25 +392,30 @@ impl MultiKeyAccount {
         })
     }
 
-    /// Fails if *every* threshold-sized signing set needs so many
-    /// post-quantum signatures (plus the serialized multi-key public key) that
-    /// no signed transaction could fit in [`MAX_TRANSACTION_SIZE_IN_BYTES`]
-    /// (e.g., more than 8 SLH-DSA-SHA2-128s or more than 17 ML-DSA-44 keys in
-    /// an all-PQ account), i.e. the account could never submit a transaction.
+    /// Fails if *every* threshold-sized signing set (signatures plus the
+    /// serialized multi-key public key and framing) exceeds
+    /// [`MAX_TRANSACTION_SIZE_IN_BYTES`] (e.g., more than 8 SLH-DSA-SHA2-128s
+    /// or more than 17 ML-DSA-44 keys in an all-PQ account), i.e. the account
+    /// could never submit a transaction.
     fn ensure_can_fit_max_transaction_size(public_key: &MultiKeyPublicKey) -> AptosResult<()> {
-        // Best case: signers pick the keys with the smallest PQ signature
-        // footprint first (classical 0B < ML-DSA-44 2,423B < SLH-DSA 7,859B).
+        // Best case: signers pick the keys with the smallest signature
+        // footprint first (classical 66B < ML-DSA-44 2,423B < SLH-DSA 7,859B).
         let mut sig_sizes: Vec<usize> = public_key
             .public_keys()
             .iter()
-            .map(|pk| pq_any_signature_bcs_len(pk.variant))
+            .map(|pk| any_signature_bcs_len(pk.variant))
             .collect();
         sig_sizes.sort_unstable();
-        let min_pq_sig_bytes: usize = sig_sizes
+        let min_sig_bytes: usize = sig_sizes
             .into_iter()
             .take(public_key.threshold() as usize)
             .sum();
-        ensure_pq_signatures_fit(public_key.to_bytes().len(), min_pq_sig_bytes).map_err(|e| {
+        ensure_signatures_fit(
+            public_key.to_bytes().len(),
+            public_key.num_keys(),
+            min_sig_bytes,
+        )
+        .map_err(|e| {
             AptosError::InvalidPublicKey(format!(
                 "{}-of-{} multi-key account cannot sign any transaction: {e}",
                 public_key.threshold(),
@@ -405,8 +430,12 @@ impl MultiKeyAccount {
         &self,
         keys: impl Iterator<Item = &'a AnyPrivateKey>,
     ) -> AptosResult<()> {
-        let pq_sig_bytes: usize = keys.map(|k| pq_any_signature_bcs_len(k.variant())).sum();
-        ensure_pq_signatures_fit(self.public_key.to_bytes().len(), pq_sig_bytes)
+        let sig_bytes: usize = keys.map(|k| any_signature_bcs_len(k.variant())).sum();
+        ensure_signatures_fit(
+            self.public_key.to_bytes().len(),
+            self.public_key.num_keys(),
+            sig_bytes,
+        )
     }
 
     fn ensure_signature_fits(&self, signature: &MultiKeySignature) -> AptosResult<()> {
@@ -469,14 +498,14 @@ impl MultiKeyAccount {
 
     /// The `threshold` owned keys [`Self::sign_message`] signs with.
     ///
-    /// Keys are ordered by increasing post-quantum signature size (classical
-    /// keys first, then ML-DSA-44, then SLH-DSA-SHA2-128s, preserving index
-    /// order within each tier), matching the best case [`Self::new`] /
-    /// [`Self::from_keys`] assume when deciding whether the account can sign at
-    /// all. The chosen subset is returned sorted by signer index.
+    /// Keys are ordered by increasing signature size (classical keys first,
+    /// then ML-DSA-44, then SLH-DSA-SHA2-128s, preserving index order within
+    /// each tier), matching the best case [`Self::new`] / [`Self::from_keys`]
+    /// assume when deciding whether the account can sign at all. The chosen
+    /// subset is returned sorted by signer index.
     fn default_signing_keys(&self) -> Vec<&(u8, AnyPrivateKey)> {
         let mut keys: Vec<_> = self.private_keys.iter().collect();
-        keys.sort_by_key(|(_, key)| pq_any_signature_bcs_len(key.variant()));
+        keys.sort_by_key(|(_, key)| any_signature_bcs_len(key.variant()));
         keys.truncate(self.threshold() as usize);
         keys.sort_by_key(|(index, _)| *index);
         keys
@@ -484,15 +513,17 @@ impl MultiKeyAccount {
 
     /// Signs a message using the owned private keys.
     ///
-    /// Signs with exactly `threshold` owned keys, preferring non-SLH-DSA keys
-    /// so the signature stays as small (and fast to produce) as possible.
+    /// Signs with exactly `threshold` owned keys, preferring keys with smaller
+    /// signature sizes (classical < ML-DSA-44 < SLH-DSA-SHA2-128s) so the
+    /// signature stays as small (and fast to produce) as possible.
     ///
     /// # Errors
     ///
     /// Returns an error if we don't have enough private keys to meet the threshold,
-    /// or if the resulting signature (e.g. more than 8 SLH-DSA-SHA2-128s
-    /// signatures) would make any signed transaction exceed
-    /// [`MAX_TRANSACTION_SIZE_IN_BYTES`]. The size check runs before signing.
+    /// or if the resulting signature (e.g. more than 8 SLH-DSA-SHA2-128s or
+    /// more than 17 ML-DSA-44 signatures) would make any signed transaction
+    /// exceed [`MAX_TRANSACTION_SIZE_IN_BYTES`]. The size check runs before
+    /// signing.
     pub fn sign_message(&self, message: &[u8]) -> AptosResult<MultiKeySignature> {
         let threshold = self.threshold() as usize;
         if self.private_keys.len() < threshold {
@@ -522,9 +553,9 @@ impl MultiKeyAccount {
     /// This function will return an error if:
     /// - Not enough indices are provided to meet the threshold
     /// - We don't own a private key at one of the specified indices
-    /// - The resulting signature (e.g. more than 8 SLH-DSA-SHA2-128s
-    ///   signatures) would make any signed transaction exceed
-    ///   [`MAX_TRANSACTION_SIZE_IN_BYTES`]; checked before signing
+    /// - The resulting signature (e.g. more than 8 SLH-DSA-SHA2-128s or
+    ///   more than 17 ML-DSA-44 signatures) would make any signed transaction
+    ///   exceed [`MAX_TRANSACTION_SIZE_IN_BYTES`]; checked before signing
     pub fn sign_with_indices(
         &self,
         message: &[u8],
@@ -1147,10 +1178,10 @@ mod tests {
     fn test_slh_size_constants_match_limit() {
         // 8 SLH signatures (plus framing) fit, 9 do not.
         assert!(
-            ensure_pq_signatures_fit(1 + 9 * 34 + 1, 8 * SLH_DSA_ANY_SIGNATURE_BCS_LEN).is_ok()
+            ensure_signatures_fit(1 + 9 * 34 + 1, 9, 8 * SLH_DSA_ANY_SIGNATURE_BCS_LEN).is_ok()
         );
         assert!(
-            ensure_pq_signatures_fit(1 + 9 * 34 + 1, 9 * SLH_DSA_ANY_SIGNATURE_BCS_LEN).is_err()
+            ensure_signatures_fit(1 + 9 * 34 + 1, 9, 9 * SLH_DSA_ANY_SIGNATURE_BCS_LEN).is_err()
         );
     }
 
@@ -1162,11 +1193,11 @@ mod tests {
 
     #[test]
     fn test_from_keys_allows_seventeen_ml_dsa_44_keys_and_rejects_eighteen() {
-        // 17-of-17 ML-DSA-44: 17 * (1315 + 2423) + framing + min raw txn = 63,622 <= 65,536.
+        // 17-of-17 ML-DSA-44: 17 * (1315 + 2423) + framing(5) + tags(2) + min raw txn(66) = 63,621 <= 65,536.
         let pks_17: Vec<_> = (0..17).map(mldsa_pk).collect();
         assert!(MultiKeyAccount::from_keys(pks_17, vec![], 17).is_ok());
 
-        // 18-of-18 ML-DSA-44: 18 * (1315 + 2423) + framing + min raw txn = 67,360 > 65,536.
+        // 18-of-18 ML-DSA-44: 18 * (1315 + 2423) + framing(5) + tags(2) + min raw txn(66) = 67,359 > 65,536.
         let pks_18: Vec<_> = (0..18).map(mldsa_pk).collect();
         let err = MultiKeyAccount::from_keys(pks_18, vec![], 18).unwrap_err();
         assert!(
@@ -1178,13 +1209,57 @@ mod tests {
     #[test]
     fn test_from_keys_allows_eighteen_ml_dsa_44_if_classical_key_reduces_sig_set() {
         // 18-of-19 with 18 ML-DSA-44 + 1 Ed25519: picking 1 Ed25519 + 17 ML-DSA-44
-        // yields 23,706 (PK) + 41,191 (17 ML-DSA sigs) + 74 = 64,971 <= 65,536.
+        // yields 23,706 (PK) + 41,257 (17 ML-DSA + 1 Ed25519 sigs) + 73 = 65,036 <= 65,536.
         let mut pks: Vec<_> = (0..18).map(mldsa_pk).collect();
         pks.push(AnyPublicKey::new(
             AnyPublicKeyVariant::Ed25519,
             vec![1u8; 32],
         ));
         assert!(MultiKeyAccount::from_keys(pks, vec![], 18).is_ok());
+    }
+
+    #[test]
+    fn test_mixed_classical_and_ml_dsa_44_size_guard_counts_classical_signatures() {
+        // 23-of-24 (18 ML-DSA-44 + 6 Ed25519):
+        //   PK = 2 + 18*1315 + 6*34 = 23,876
+        //   Sigs (6 Ed25519 + 17 ML-DSA) = 6*66 + 17*2423 = 41,587
+        //   Lower bound = 66 + 2 + 23,876 + 5 + 41,587 = 65,536 == MAX_TRANSACTION_SIZE_IN_BYTES.
+        let mut pks_24: Vec<_> = (0..18).map(mldsa_pk).collect();
+        pks_24.extend((0..6).map(|i| AnyPublicKey::new(AnyPublicKeyVariant::Ed25519, vec![i; 32])));
+        assert!(MultiKeyAccount::from_keys(pks_24, vec![], 23).is_ok());
+
+        // 24-of-25 (18 ML-DSA-44 + 7 Ed25519):
+        //   PK = 2 + 18*1315 + 7*34 = 23,910
+        //   Sigs (7 Ed25519 + 17 ML-DSA) = 7*66 + 17*2423 = 41,653
+        //   Lower bound = 66 + 2 + 23,910 + 6 + 41,653 = 65,637 > 65,536.
+        // Without counting classical signatures this would have been 65,175 <= 65,536.
+        let mut pks_25: Vec<_> = (0..18).map(mldsa_pk).collect();
+        pks_25.extend((0..7).map(|i| AnyPublicKey::new(AnyPublicKeyVariant::Ed25519, vec![i; 32])));
+        let err = MultiKeyAccount::from_keys(pks_25, vec![], 24).unwrap_err();
+        assert!(
+            err.to_string().contains("maximum transaction size"),
+            "{err}"
+        );
+
+        // 32-of-32 (17 ML-DSA-44 + 15 Ed25519): 65,122 <= 65,536 (fits).
+        let mut pks_ed: Vec<_> = (0..17).map(mldsa_pk).collect();
+        pks_ed
+            .extend((0..15).map(|i| AnyPublicKey::new(AnyPublicKeyVariant::Ed25519, vec![i; 32])));
+        assert!(MultiKeyAccount::from_keys(pks_ed, vec![], 32).is_ok());
+
+        // 32-of-32 (17 ML-DSA-44 + 15 Secp256k1):
+        //   PK = 2 + 17*1315 + 15*67 = 23,362
+        //   Sigs = 17*2423 + 15*66 = 42,181
+        //   Lower bound = 66 + 2 + 23,362 + 6 + 42,181 = 65,617 > 65,536.
+        let mut pks_secp: Vec<_> = (0..17).map(mldsa_pk).collect();
+        pks_secp.extend(
+            (0..15).map(|i| AnyPublicKey::new(AnyPublicKeyVariant::Secp256k1, vec![i; 65])),
+        );
+        let err = MultiKeyAccount::from_keys(pks_secp, vec![], 32).unwrap_err();
+        assert!(
+            err.to_string().contains("maximum transaction size"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1288,12 +1363,20 @@ mod tests {
 
     #[test]
     fn test_ensure_signature_fits_rejects_oversized_signature() {
-        // 8 SLH keys + 24 Ed25519 keys, 32-of-32: every signing set needs
-        // exactly 8 SLH signatures, which pass the SLH-only pre-check, but
-        // the 24 extra Ed25519 signatures push the total past 64 KiB.
+        // 8 SLH keys + 24 Ed25519 keys, 32-of-32: the 24 Ed25519 signatures
+        // (1,584 B) push the total to 65,620 B > 64 KiB, so `from_keys` now
+        // rejects it upfront.
         let mut pks: Vec<_> = (0..8).map(slh_pk).collect();
         pks.extend((0..24).map(|i| AnyPublicKey::new(AnyPublicKeyVariant::Ed25519, vec![i; 32])));
-        let account = MultiKeyAccount::from_keys(pks, vec![], 32).unwrap();
+        let err = MultiKeyAccount::from_keys(pks.clone(), vec![], 32).unwrap_err();
+        assert!(
+            err.to_string().contains("maximum transaction size"),
+            "{err}"
+        );
+
+        // `view_only` bypasses the constructor guard so we can still test
+        // `ensure_signature_fits` directly on the assembled signature.
+        let account = MultiKeyAccount::view_only(pks, 32).unwrap();
 
         let sigs: Vec<_> = (0u8..32)
             .map(|i| {
