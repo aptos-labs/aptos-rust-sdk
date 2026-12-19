@@ -469,6 +469,8 @@ mod wire {
     const SECP256_SIGNATURE_LEN: usize = 64;
     const SLH_DSA_SHA2_128S_PUBLIC_KEY_LEN: usize = 32;
     const SLH_DSA_SHA2_128S_SIGNATURE_LEN: usize = 7856;
+    const ML_DSA_44_PUBLIC_KEY_LEN: usize = 1312;
+    const ML_DSA_44_SIGNATURE_LEN: usize = 2420;
 
     fn check_len(what: &str, bytes: &[u8], expected: usize) -> Result<(), String> {
         if bytes.len() == expected {
@@ -492,6 +494,7 @@ mod wire {
         Keyless(Unsupported),
         FederatedKeyless(Unsupported),
         SlhDsaSha2_128s(Vec<u8>),
+        MlDsa44(Vec<u8>),
     }
 
     /// On-chain `AnyPublicKey`, with exact per-variant length validation.
@@ -527,6 +530,12 @@ mod wire {
                     b,
                     "SLH-DSA-SHA2-128s public key",
                     SLH_DSA_SHA2_128S_PUBLIC_KEY_LEN,
+                ),
+                AnyPublicKeyRepr::MlDsa44(b) => (
+                    AnyPublicKeyVariant::MlDsa44,
+                    b,
+                    "ML-DSA-44 public key",
+                    ML_DSA_44_PUBLIC_KEY_LEN,
                 ),
                 AnyPublicKeyRepr::Keyless(never) | AnyPublicKeyRepr::FederatedKeyless(never) => {
                     match never {}
@@ -591,6 +600,7 @@ mod wire {
         WebAuthn(WebAuthn),
         Keyless(Unsupported),
         SlhDsaSha2_128s(Vec<u8>),
+        MlDsa44(Vec<u8>),
     }
 
     /// On-chain `AnySignature`, with exact per-variant length validation.
@@ -627,6 +637,10 @@ mod wire {
                         SLH_DSA_SHA2_128S_SIGNATURE_LEN,
                     )?;
                     (AnySignatureVariant::SlhDsaSha2_128s, b)
+                }
+                AnySignatureRepr::MlDsa44(b) => {
+                    check_len("ML-DSA-44 signature", &b, ML_DSA_44_SIGNATURE_LEN)?;
+                    (AnySignatureVariant::MlDsa44, b)
                 }
                 AnySignatureRepr::Keyless(never) => match never {},
             };
@@ -777,30 +791,34 @@ fn zeroed_multi_key_signature(signature: &[u8]) -> Vec<u8> {
     }
 }
 
-/// Builds a BCS-encoded zeroed `AnySignature::SlhDsa_Sha2_128s` (7,856 zero
-/// bytes) when `public_key` is a valid BCS-encoded
-/// `AnyPublicKey::SlhDsa_Sha2_128s`, so transaction simulation preserves the
-/// ~7.9 KB signature size for accurate gas estimation. Returns `None` for all
-/// other `SingleKey` variants (which collapse to `NoAccountAuthenticator`).
-fn zeroed_slh_dsa_single_key_signature(public_key: &[u8]) -> Option<Vec<u8>> {
+/// Builds a BCS-encoded zeroed post-quantum `AnySignature` when `public_key`
+/// is a valid BCS-encoded `AnyPublicKey::SlhDsa_Sha2_128s` (7,856 zero bytes)
+/// or `AnyPublicKey::MlDsa44` (2,420 zero bytes), so transaction simulation
+/// preserves the large post-quantum public key + signature size for accurate
+/// gas estimation. Returns `None` for all other `SingleKey` variants (which
+/// collapse to `NoAccountAuthenticator`).
+fn zeroed_pq_single_key_signature(public_key: &[u8]) -> Option<Vec<u8>> {
     use crate::crypto::{AnyPublicKey, AnyPublicKeyVariant, AnySignature, AnySignatureVariant};
 
     const SLH_DSA_SHA2_128S_PK_LEN: usize = 32;
     const SLH_DSA_SHA2_128S_SIG_LEN: usize = 7856;
+    const ML_DSA_44_PK_LEN: usize = 1312;
+    const ML_DSA_44_SIG_LEN: usize = 2420;
 
     let pk = AnyPublicKey::from_bcs_bytes(public_key).ok()?;
-    if pk.variant == AnyPublicKeyVariant::SlhDsaSha2_128s
-        && pk.bytes.len() == SLH_DSA_SHA2_128S_PK_LEN
-    {
-        Some(
+    match pk.variant {
+        AnyPublicKeyVariant::SlhDsaSha2_128s if pk.bytes.len() == SLH_DSA_SHA2_128S_PK_LEN => Some(
             AnySignature::new(
                 AnySignatureVariant::SlhDsaSha2_128s,
                 vec![0u8; SLH_DSA_SHA2_128S_SIG_LEN],
             )
             .to_bcs_bytes(),
-        )
-    } else {
-        None
+        ),
+        AnyPublicKeyVariant::MlDsa44 if pk.bytes.len() == ML_DSA_44_PK_LEN => Some(
+            AnySignature::new(AnySignatureVariant::MlDsa44, vec![0u8; ML_DSA_44_SIG_LEN])
+                .to_bcs_bytes(),
+        ),
+        _ => None,
     }
 }
 
@@ -959,11 +977,11 @@ impl AccountAuthenticator {
     ///
     /// * [`SingleKey`](AccountAuthenticator::SingleKey)
     ///   keeps its public key and replaces the signature with a BCS-encoded
-    ///   7,856-byte zeroed `AnySignature` for SLH-DSA-SHA2-128s accounts (so
-    ///   simulation accounts for the ~7.9 KB signature size when estimating
-    ///   gas), and otherwise becomes
-    ///   [`AccountAuthenticator::NoAccountAuthenticator`], matching the common
-    ///   workaround for unified-key accounts.
+    ///   zeroed `AnySignature` for post-quantum accounts (7,856 bytes for
+    ///   SLH-DSA-SHA2-128s, 2,420 bytes for ML-DSA-44) so simulation accounts
+    ///   for the large key/signature size when estimating gas, and otherwise
+    ///   becomes [`AccountAuthenticator::NoAccountAuthenticator`], matching the
+    ///   common workaround for unified-key accounts.
     /// * [`Ed25519`](AccountAuthenticator::Ed25519), [`MultiEd25519`](AccountAuthenticator::MultiEd25519),
     ///   and [`MultiKey`](AccountAuthenticator::MultiKey) keep their public key material but replace
     ///   only the signature bytes with zeros. For `MultiEd25519` / `MultiKey` the surrounding
@@ -992,7 +1010,7 @@ impl AccountAuthenticator {
                 public_key,
                 signature: _,
             } => {
-                if let Some(signature) = zeroed_slh_dsa_single_key_signature(&public_key) {
+                if let Some(signature) = zeroed_pq_single_key_signature(&public_key) {
                     Self::SingleKey {
                         public_key,
                         signature,
@@ -1506,6 +1524,43 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "ml-dsa-44")]
+    #[test]
+    fn test_account_authenticator_single_key_ml_dsa_44_verify_and_derived_address() {
+        use crate::crypto::{AnyPublicKey, AnySignature};
+
+        let f = crate::crypto::ml_dsa_44::test_support::fixture();
+        let private_key = &f.private_key;
+        let message = crate::crypto::ml_dsa_44::test_support::MESSAGE;
+        let public_key = AnyPublicKey::ml_dsa_44(&f.public_key);
+        let signature = AnySignature::ml_dsa_44(&f.signature);
+        // Pin the divergent variant indices: PK 6, signature 5.
+        assert_eq!(public_key.to_bcs_bytes()[0], 6);
+        assert_eq!(signature.to_bcs_bytes()[0], 5);
+        let auth =
+            AccountAuthenticator::single_key(public_key.to_bcs_bytes(), signature.to_bcs_bytes());
+
+        auth.verify(message).unwrap();
+        assert!(auth.verify(b"wrong message").is_err());
+        assert_eq!(
+            auth.derived_address().unwrap(),
+            private_key.public_key().to_address()
+        );
+
+        // Wire format: variant tag 2, then PK BCS inline (1315B), then sig BCS inline (2423B).
+        let serialized = aptos_bcs::to_bytes(&auth).unwrap();
+        assert_eq!(serialized[0], 2, "AccountAuthenticator::SingleKey variant");
+        assert_eq!(serialized[1], 6, "AnyPublicKey::MlDsa44 variant");
+        assert_eq!(&serialized[2..4], &[0xA0, 0x0A], "ULEB128(1312)");
+        assert_eq!(
+            serialized.len(),
+            1 + public_key.to_bcs_bytes().len() + signature.to_bcs_bytes().len()
+        );
+
+        let back: AccountAuthenticator = aptos_bcs::from_bytes(&serialized).unwrap();
+        assert_eq!(back, auth);
+    }
+
     #[cfg(feature = "ed25519")]
     #[test]
     fn test_account_authenticator_multi_ed25519_verify_and_derived_address() {
@@ -2013,6 +2068,38 @@ mod tests {
     }
 
     #[test]
+    fn test_account_authenticator_for_simulate_endpoint_ml_dsa_44_keeps_zeroed_single_key() {
+        use crate::crypto::{AnyPublicKey, AnyPublicKeyVariant, AnySignature, AnySignatureVariant};
+
+        let pk = AnyPublicKey::new(AnyPublicKeyVariant::MlDsa44, vec![0x11u8; 1312]);
+        let pk_bcs = pk.to_bcs_bytes();
+        let sig = AnySignature::new(AnySignatureVariant::MlDsa44, vec![0xAAu8; 2420]);
+        let sig_bcs = sig.to_bcs_bytes();
+
+        let auth = AccountAuthenticator::single_key(pk_bcs.clone(), sig_bcs);
+        let sanitized = auth.for_simulate_endpoint();
+
+        let AccountAuthenticator::SingleKey {
+            public_key,
+            signature,
+        } = sanitized
+        else {
+            panic!("expected ML-DSA-44 SingleKey authenticator to be preserved for simulation");
+        };
+
+        assert_eq!(public_key, pk_bcs);
+        assert_eq!(signature.len(), 1 + 2 + 2420);
+        assert_eq!(signature[0], 5, "AnySignature::MlDsa44 variant tag");
+        assert_eq!(&signature[1..3], &[0xF4, 0x12], "ULEB128(2420)");
+        assert!(signature[3..].iter().all(|&b| b == 0));
+
+        let parsed = AnySignature::from_bcs_bytes(&signature).unwrap();
+        assert_eq!(parsed.variant, AnySignatureVariant::MlDsa44);
+        assert_eq!(parsed.bytes.len(), 2420);
+        assert!(parsed.bytes.iter().all(|&b| b == 0));
+    }
+
+    #[test]
     fn test_ed25519_account_authenticator_bcs_roundtrip() {
         let auth = AccountAuthenticator::ed25519(vec![0x55; 32], vec![0x66; 64]);
         let bytes = aptos_bcs::to_bytes(&auth).unwrap();
@@ -2046,13 +2133,18 @@ mod tests {
     fn test_single_key_authenticator_bcs_rejects_wrong_inner_lengths() {
         // (pk_tag, pk_len, sig_tag, sig_len): every case violates an exact
         // aptos-core length (Ed25519 32/64, secp256k1 65/64, secp256r1 pk 65,
-        // SLH-DSA-SHA2-128s 32/7856), so the chain cannot parse it.
+        // SLH-DSA-SHA2-128s 32/7856, ML-DSA-44 1312/2420), so the chain cannot parse it.
         let cases: &[(u8, usize, u8, usize)] = &[
             (5, 31, 4, 7856),
             (5, 32, 4, 100),
             (5, 0, 4, 0),
             (5, 33, 4, 7857),
             (5, 32, 4, 7855),
+            (6, 1311, 5, 2420),
+            (6, 1313, 5, 2420),
+            (6, 1312, 5, 2419),
+            (6, 1312, 5, 2421),
+            (6, 0, 5, 0),
             (0, 31, 0, 64),
             (0, 32, 0, 63),
             (0, 33, 0, 65),
@@ -2072,9 +2164,12 @@ mod tests {
 
     #[test]
     fn test_single_key_authenticator_bcs_accepts_exact_inner_lengths() {
-        for (pk_tag, pk_len, sig_tag, sig_len) in
-            [(5u8, 32, 4u8, 7856), (0, 32, 0, 64), (1, 65, 1, 64)]
-        {
+        for (pk_tag, pk_len, sig_tag, sig_len) in [
+            (6u8, 1312, 5u8, 2420),
+            (5u8, 32, 4u8, 7856),
+            (0, 32, 0, 64),
+            (1, 65, 1, 64),
+        ] {
             let bytes = raw_single_key_bytes(pk_tag, pk_len, sig_tag, sig_len);
             let auth: AccountAuthenticator = aptos_bcs::from_bytes(&bytes).unwrap();
             assert_eq!(aptos_bcs::to_bytes(&auth).unwrap(), bytes);

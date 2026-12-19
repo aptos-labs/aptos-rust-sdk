@@ -1253,10 +1253,13 @@ impl Aptos {
 ///   bytes plus a 4-byte bitmap with bits `0..t` set, where `t` is the
 ///   account's threshold (recovered from the pubkey's last byte).
 /// * `SINGLE_KEY_SCHEME` -- Wraps any single-key account (`Ed25519SingleKey`,
-///   `Secp256k1`, `Secp256r1`, `WebAuthn`) by emitting a zeroed `AnySignature`
-///   whose variant tag matches the account's pubkey variant.
+///   `Secp256k1`, `Secp256r1`, `WebAuthn`, `SlhDsaSha2_128s`, `MlDsa44`) by
+///   emitting a zeroed `AnySignature` whose variant tag matches the account's
+///   pubkey variant.
 /// * `MULTI_KEY_SCHEME` -- Wraps a `MultiKey` account by emitting a zeroed
-///   `MultiKeySignature` whose `AnySignature` variants match the pubkeys.
+///   `MultiKeySignature` for the `threshold` pubkeys with the smallest
+///   placeholder signature size (classical < ML-DSA-44 < SLH-DSA, tie-breaking
+///   by ascending index), ordered by ascending index with matching bitmap bits.
 fn build_zero_signed_authenticator<A: Account>(
     account: &A,
 ) -> AptosResult<crate::transaction::TransactionAuthenticator> {
@@ -1335,34 +1338,46 @@ fn build_zero_signed_authenticator<A: Account>(
         }
 
         // MultiKey: pubkey is `num_keys || (variant || ULEB128(len) || bytes) * n || threshold`.
-        // Emit a zeroed MultiKeySignature: one zero AnySignature per pubkey
-        // for the first `threshold` keys, plus the BCS BitVec length prefix
-        // and a bitmap with bits 0..threshold set (MSB-first).
+        // Emit a zeroed MultiKeySignature for the `threshold` keys with the
+        // smallest placeholder signature size (classical < ML-DSA-44 < SLH-DSA,
+        // tie-breaking by ascending index), ordered by ascending key index,
+        // matching `MultiKeyAccount::default_signing_keys()`, plus the BCS
+        // BitVec length prefix and a bitmap with those exact index bits set
+        // (MSB-first).
         s if s == MULTI_KEY_SCHEME => {
             let (variants, threshold) = parse_multi_key_pubkey(&pubkey_bytes)?;
-            if threshold == 0 || (threshold as usize) > variants.len() {
+            if threshold == 0 || (threshold as usize) > variants.len() || variants.len() > 32 {
                 return Err(crate::error::AptosError::transaction(
                     "simulate(): invalid MultiKey threshold",
                 ));
             }
-            let mut sig_bytes = Vec::with_capacity(1 + threshold as usize * 66 + 1 + 4);
+            let mut chosen: Vec<(usize, u8)> = variants.into_iter().enumerate().collect();
+            chosen.sort_by_key(|&(i, variant)| {
+                (zero_any_signature_len(variant).unwrap_or(usize::MAX), i)
+            });
+            chosen.truncate(threshold as usize);
+            chosen.sort_by_key(|&(i, _)| i);
+
+            let total_sig_bytes: usize = chosen
+                .iter()
+                .map(|&(_, variant)| zero_any_signature_len(variant).unwrap_or(0))
+                .sum();
+            let mut sig_bytes = Vec::with_capacity(1 + total_sig_bytes + 1 + 4);
             sig_bytes.push(threshold); // ULEB128(num_sigs); fits in 1 byte for n <= 32.
-            for variant in variants.iter().take(threshold as usize) {
-                let zero_sig = zero_any_signature_for_variant(*variant).ok_or_else(|| {
+            let mut bitmap = [0u8; 4];
+            for (i, variant) in chosen {
+                let zero_sig = zero_any_signature_for_variant(variant).ok_or_else(|| {
                     crate::error::AptosError::transaction(
                         "simulate(): unsupported AnyPublicKey variant in MultiKey account",
                     )
                 })?;
                 sig_bytes.extend_from_slice(&zero_sig);
-            }
-            // BitVec length prefix + 4-byte bitmap (MSB-first).
-            sig_bytes.push(4);
-            let mut bitmap = [0u8; 4];
-            for i in 0..threshold as usize {
                 let byte = i / 8;
                 let bit = i % 8;
                 bitmap[byte] |= 0b1000_0000_u8 >> bit;
             }
+            // BitVec length prefix + 4-byte bitmap (MSB-first).
+            sig_bytes.push(4);
             sig_bytes.extend_from_slice(&bitmap);
             Ok(TransactionAuthenticator::single_sender(
                 AccountAuthenticator::multi_key(pubkey_bytes, sig_bytes),
@@ -1382,6 +1397,17 @@ fn build_zero_signed_authenticator<A: Account>(
 fn zero_any_signature_for_pubkey(any_public_key_bcs: &[u8]) -> Option<Vec<u8>> {
     let variant = *any_public_key_bcs.first()?;
     zero_any_signature_for_variant(variant)
+}
+
+/// BCS byte length of the zero `AnySignature` placeholder emitted by
+/// [`zero_any_signature_for_variant`] for the given `AnyPublicKey` variant tag.
+fn zero_any_signature_len(variant: u8) -> Option<usize> {
+    match variant {
+        0..=2 => Some(1 + 1 + 64),
+        5 => Some(1 + 2 + 7856),
+        6 => Some(1 + 2 + 2420),
+        _ => None,
+    }
 }
 
 /// Builds a BCS-encoded zero `AnySignature` for the given variant tag.
@@ -1409,6 +1435,15 @@ fn zero_any_signature_for_variant(variant: u8) -> Option<Vec<u8>> {
             out.push(4);
             out.extend_from_slice(&[0xB0, 0x3D]); // ULEB128(7856)
             out.extend(std::iter::repeat_n(0u8, 7856));
+            Some(out)
+        }
+        // AnyPublicKey::MlDsa44 (6) pairs with
+        // AnySignature::MlDsa44 (5) and a 2,420-byte zero payload.
+        6 => {
+            let mut out = Vec::with_capacity(1 + 2 + 2420);
+            out.push(5);
+            out.extend_from_slice(&[0xF4, 0x12]); // ULEB128(2420)
+            out.extend(std::iter::repeat_n(0u8, 2420));
             Some(out)
         }
         _ => None,
@@ -2186,10 +2221,14 @@ mod tests {
     const TEST_TXN_HASH: &str =
         "0x0000000000000000000000000000000000000000000000000000000000000001";
 
-    // Only the account-signing tests (Ed25519 / SLH-DSA) exercise the full
+    // Only the account-signing tests (Ed25519 / SLH-DSA / ML-DSA-44) exercise the full
     // build flow; gate the helpers identically so no feature set sees them
     // as dead code.
-    #[cfg(any(feature = "ed25519", feature = "slh-dsa-sha2-128s"))]
+    #[cfg(any(
+        feature = "ed25519",
+        feature = "slh-dsa-sha2-128s",
+        feature = "ml-dsa-44"
+    ))]
     async fn mount_seq_number(server: &MockServer, seq: u64) {
         Mock::given(method("GET"))
             .and(path_regex(r"^/v1/accounts/0x[0-9a-f]+$"))
@@ -2201,7 +2240,11 @@ mod tests {
             .await;
     }
 
-    #[cfg(any(feature = "ed25519", feature = "slh-dsa-sha2-128s"))]
+    #[cfg(any(
+        feature = "ed25519",
+        feature = "slh-dsa-sha2-128s",
+        feature = "ml-dsa-44"
+    ))]
     async fn mount_gas_price(server: &MockServer) {
         Mock::given(method("GET"))
             .and(path("/v1/estimate_gas_price"))
@@ -2277,7 +2320,11 @@ mod tests {
 
     /// Mounts every endpoint required for `build_transaction` on a custom
     /// (chain-id 0) network: sequence number, gas price, and ledger info.
-    #[cfg(any(feature = "ed25519", feature = "slh-dsa-sha2-128s"))]
+    #[cfg(any(
+        feature = "ed25519",
+        feature = "slh-dsa-sha2-128s",
+        feature = "ml-dsa-44"
+    ))]
     async fn mount_build_flow(server: &MockServer, seq: u64, chain_id: u8) {
         mount_seq_number(server, seq).await;
         mount_gas_price(server).await;
@@ -2618,6 +2665,309 @@ mod tests {
         }
 
         // The offline builder shortcut is likewise scheme-agnostic.
+        let signed = TransactionBuilder::new()
+            .sender(account.address())
+            .sequence_number(0)
+            .payload(payload)
+            .chain_id(ChainId::new(4))
+            .build_and_sign(&account)
+            .unwrap();
+        signed.verify_signature().unwrap();
+    }
+
+    #[cfg(all(feature = "slh-dsa-sha2-128s", feature = "ml-dsa-44"))]
+    #[tokio::test]
+    async fn test_simulate_with_mixed_slh_and_ml_dsa_44_multi_key_matches_signed_bitmap() {
+        let server = MockServer::start().await;
+        mount_build_flow(&server, 0, 4).await;
+        mount_simulate(&server).await;
+
+        let aptos = create_mock_aptos(&server);
+        let slh = crate::crypto::slh_dsa_sha2_128s::test_support::fixture()
+            .private_key
+            .clone();
+        let mldsa = crate::crypto::ml_dsa_44::test_support::fixture()
+            .private_key
+            .clone();
+
+        // Registered order puts the larger SLH-DSA key first and ML-DSA-44 second
+        // with threshold 1. Both signing and simulation must pick index 1 (ML-DSA-44).
+        let account = crate::account::MultiKeyAccount::new(
+            vec![
+                crate::account::AnyPrivateKey::slh_dsa_sha2_128s(slh),
+                crate::account::AnyPrivateKey::ml_dsa_44(mldsa),
+            ],
+            1,
+        )
+        .unwrap();
+        let payload = crate::transaction::EntryFunction::apt_transfer(AccountAddress::ONE, 1000)
+            .unwrap()
+            .into();
+
+        let result = aptos.simulate(&account, payload).await.unwrap();
+        assert!(result.success());
+
+        let requests = server.received_requests().await.unwrap();
+        let sim_req = requests
+            .iter()
+            .find(|r| r.url.path() == "/v1/transactions/simulate")
+            .expect("expected POST /v1/transactions/simulate");
+        let sim_txn: SignedTransaction = aptos_bcs::from_bytes(&sim_req.body).unwrap();
+        let crate::transaction::authenticator::TransactionAuthenticator::SingleSender {
+            sender:
+                crate::transaction::authenticator::AccountAuthenticator::MultiKey {
+                    public_key,
+                    signature,
+                },
+        } = &sim_txn.authenticator
+        else {
+            panic!("expected SingleSender(MultiKey) authenticator");
+        };
+        assert_eq!(public_key, &account.public_key_bytes());
+
+        let sim_multi_sig = crate::crypto::MultiKeySignature::from_bytes(signature).unwrap();
+        let signed_multi_sig = account.sign_message(b"bitmap parity").unwrap();
+        assert_eq!(
+            sim_multi_sig.bitmap(),
+            signed_multi_sig.bitmap(),
+            "simulated and signed MultiKey bitmaps must select the same signer indices"
+        );
+        assert!(
+            !sim_multi_sig.has_signature(0),
+            "must skip SLH-DSA at index 0"
+        );
+        assert!(
+            sim_multi_sig.has_signature(1),
+            "must select ML-DSA-44 at index 1"
+        );
+        assert_eq!(sim_multi_sig.signatures().len(), 1);
+        assert_eq!(
+            sim_multi_sig.signatures()[0].1.variant,
+            crate::crypto::AnySignatureVariant::MlDsa44
+        );
+        assert!(
+            sim_multi_sig.signatures()[0]
+                .1
+                .bytes
+                .iter()
+                .all(|&b| b == 0)
+        );
+        assert!(
+            sim_req.body.len() < 5_000,
+            "simulated txn ({} bytes) must not carry a 7,856-byte SLH-DSA placeholder",
+            sim_req.body.len()
+        );
+    }
+
+    #[cfg(all(feature = "slh-dsa-sha2-128s", feature = "ml-dsa-44"))]
+    #[test]
+    fn test_zero_signed_authenticator_mixed_slh_ml_dsa_44_fits_under_64kib() {
+        let slh = crate::crypto::slh_dsa_sha2_128s::test_support::fixture()
+            .private_key
+            .clone();
+        let mldsa = crate::crypto::ml_dsa_44::test_support::fixture()
+            .private_key
+            .clone();
+
+        // 9-of-11 [SLH x 9, ML-DSA-44 x 2]: picking the first 9 keys (all SLH)
+        // would produce 70,731 bytes of signatures (> 64 KiB), whereas picking
+        // the smallest 9 keys (7 SLH + 2 ML-DSA-44) stays under 64 KiB.
+        let mut keys: Vec<_> = (0..9)
+            .map(|_| crate::account::AnyPrivateKey::slh_dsa_sha2_128s(slh.clone()))
+            .collect();
+        keys.push(crate::account::AnyPrivateKey::ml_dsa_44(mldsa.clone()));
+        keys.push(crate::account::AnyPrivateKey::ml_dsa_44(mldsa));
+        let account = crate::account::MultiKeyAccount::new(keys, 9).unwrap();
+
+        let auth = super::build_zero_signed_authenticator(&account).unwrap();
+        let auth_bytes = aptos_bcs::to_bytes(&auth).unwrap();
+        assert!(
+            auth_bytes.len() < crate::transaction::MAX_TRANSACTION_SIZE_IN_BYTES,
+            "simulated authenticator ({} bytes) must fit within 64 KiB",
+            auth_bytes.len()
+        );
+        let crate::transaction::authenticator::TransactionAuthenticator::SingleSender {
+            sender:
+                crate::transaction::authenticator::AccountAuthenticator::MultiKey { signature, .. },
+        } = auth
+        else {
+            panic!("expected MultiKey authenticator");
+        };
+        let sim_sig = crate::crypto::MultiKeySignature::from_bytes(&signature).unwrap();
+        let expected_indices: Vec<u8> = vec![0, 1, 2, 3, 4, 5, 6, 9, 10];
+        let actual_indices: Vec<u8> = sim_sig.signatures().iter().map(|(i, _)| *i).collect();
+        assert_eq!(actual_indices, expected_indices);
+    }
+
+    #[cfg(all(
+        feature = "ed25519",
+        feature = "ml-dsa-44",
+        feature = "slh-dsa-sha2-128s"
+    ))]
+    #[test]
+    fn test_zero_signed_authenticator_three_tier_multi_key_matches_signed_bitmap() {
+        let slh = crate::crypto::slh_dsa_sha2_128s::test_support::fixture()
+            .private_key
+            .clone();
+        let mldsa = crate::crypto::ml_dsa_44::test_support::fixture()
+            .private_key
+            .clone();
+        let ed = crate::crypto::Ed25519PrivateKey::generate();
+
+        // [SLH (0), ML-DSA-44 (1), Ed25519 (2)], threshold 2 -> both simulate
+        // and sign must pick indices [1, 2] in ascending index order.
+        let account = crate::account::MultiKeyAccount::new(
+            vec![
+                crate::account::AnyPrivateKey::slh_dsa_sha2_128s(slh),
+                crate::account::AnyPrivateKey::ml_dsa_44(mldsa),
+                crate::account::AnyPrivateKey::ed25519(ed),
+            ],
+            2,
+        )
+        .unwrap();
+
+        let auth = super::build_zero_signed_authenticator(&account).unwrap();
+        let crate::transaction::authenticator::TransactionAuthenticator::SingleSender {
+            sender:
+                crate::transaction::authenticator::AccountAuthenticator::MultiKey { signature, .. },
+        } = auth
+        else {
+            panic!("expected MultiKey authenticator");
+        };
+        let sim_sig = crate::crypto::MultiKeySignature::from_bytes(&signature).unwrap();
+        let signed_sig = account.sign_message(b"three-tier parity").unwrap();
+        assert_eq!(sim_sig.bitmap(), signed_sig.bitmap());
+        assert_eq!(
+            sim_sig
+                .signatures()
+                .iter()
+                .map(|(i, s)| (*i, s.variant))
+                .collect::<Vec<_>>(),
+            vec![
+                (1, crate::crypto::AnySignatureVariant::MlDsa44),
+                (2, crate::crypto::AnySignatureVariant::Ed25519),
+            ]
+        );
+    }
+
+    // Gated on `ml-dsa-44` only (not `ed25519`): proves simulation works in an
+    // ML-DSA-44-only build (`--no-default-features --features ml-dsa-44`).
+    #[cfg(feature = "ml-dsa-44")]
+    #[tokio::test]
+    async fn test_simulate_with_ml_dsa_44_account_includes_signature_placeholder() {
+        use crate::account::Account as _;
+        use crate::transaction::authenticator::{AccountAuthenticator, TransactionAuthenticator};
+
+        let server = MockServer::start().await;
+        mount_build_flow(&server, 0, 4).await;
+        mount_simulate(&server).await;
+
+        let aptos = create_mock_aptos(&server);
+        let account = crate::account::MlDsa44Account::from_private_key(
+            crate::crypto::ml_dsa_44::test_support::fixture()
+                .private_key
+                .clone(),
+        );
+        let payload = crate::transaction::EntryFunction::apt_transfer(AccountAddress::ONE, 1000)
+            .unwrap()
+            .into();
+
+        let result = aptos.simulate(&account, payload).await.unwrap();
+        assert!(result.success());
+
+        let requests = server.received_requests().await.unwrap();
+        let sim_req = requests
+            .iter()
+            .find(|r| r.url.path() == "/v1/transactions/simulate")
+            .expect("expected POST /v1/transactions/simulate");
+
+        let mut expected_sig = Vec::with_capacity(1 + 2 + 2420);
+        expected_sig.push(5);
+        expected_sig.extend_from_slice(&[0xF4, 0x12]);
+        expected_sig.extend(std::iter::repeat_n(0u8, 2420));
+
+        let expected_auth = TransactionAuthenticator::single_sender(
+            AccountAuthenticator::single_key(account.public_key_bytes(), expected_sig.clone()),
+        );
+        let expected_auth_bytes = aptos_bcs::to_bytes(&expected_auth).unwrap();
+        // Exact wire layout: SingleSender(4) || SingleKey(2) || AnyPublicKey(1315) || AnySignature(2423).
+        assert_eq!(expected_auth_bytes.len(), 2 + 1315 + 1 + 2 + 2420);
+        assert_eq!(&expected_auth_bytes[..2], &[4, 2]);
+        assert_eq!(
+            &expected_auth_bytes[2..1317],
+            account.public_key_bytes().as_slice()
+        );
+        assert_eq!(&expected_auth_bytes[1317..], expected_sig.as_slice());
+
+        assert!(
+            sim_req.body.len() > 2420 + 1312,
+            "simulate request body ({} bytes) must carry the 1,312-byte PK and 2,420-byte ML-DSA-44 signature placeholder",
+            sim_req.body.len()
+        );
+        assert!(
+            sim_req.body.ends_with(&expected_auth_bytes),
+            "simulate request body must end with SingleSender(SingleKey(pk, zeroed 2,420-byte ML-DSA-44 sig))"
+        );
+    }
+
+    // Gated on `ml-dsa-44` only (not `ed25519`): proves key-type-agnostic
+    // signing/submission helpers work in an ML-DSA-44-only build
+    // (`--no-default-features --features ml-dsa-44`).
+    #[cfg(feature = "ml-dsa-44")]
+    #[tokio::test]
+    async fn test_submit_helpers_with_ml_dsa_44_account_without_ed25519() {
+        let server = MockServer::start().await;
+        mount_build_flow(&server, 0, 4).await;
+        mount_submit(&server).await;
+        mount_wait(&server).await;
+
+        let aptos = create_mock_aptos(&server);
+        let account = crate::account::MlDsa44Account::from_private_key(
+            crate::crypto::ml_dsa_44::test_support::fixture()
+                .private_key
+                .clone(),
+        );
+        let payload: TransactionPayload =
+            crate::transaction::EntryFunction::apt_transfer(AccountAddress::ONE, 1000)
+                .unwrap()
+                .into();
+
+        let pending = aptos
+            .sign_and_submit(&account, payload.clone())
+            .await
+            .unwrap();
+        assert_eq!(pending.into_inner().hash().to_string(), TEST_TXN_HASH);
+
+        let response = aptos
+            .transfer_apt(&account, AccountAddress::ONE, 1000)
+            .await
+            .unwrap();
+        assert_eq!(
+            response
+                .into_inner()
+                .get("success")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+
+        let results = aptos
+            .submit_batch(&account, vec![payload.clone()])
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+
+        let requests = server.received_requests().await.unwrap();
+        let submits: Vec<_> = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/v1/transactions")
+            .collect();
+        assert_eq!(submits.len(), 3);
+        for req in submits {
+            let signed: SignedTransaction = aptos_bcs::from_bytes(&req.body).unwrap();
+            assert_eq!(signed.sender(), account.address());
+            signed.verify_signature().unwrap();
+        }
+
         let signed = TransactionBuilder::new()
             .sender(account.address())
             .sequence_number(0)
