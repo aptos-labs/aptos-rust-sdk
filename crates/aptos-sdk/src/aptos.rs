@@ -1346,7 +1346,8 @@ fn build_zero_signed_authenticator<A: Account>(
         // (MSB-first).
         s if s == MULTI_KEY_SCHEME => {
             let (variants, threshold) = parse_multi_key_pubkey(&pubkey_bytes)?;
-            if threshold == 0 || (threshold as usize) > variants.len() || variants.len() > 32 {
+            let num_keys = variants.len();
+            if threshold == 0 || (threshold as usize) > num_keys || num_keys > 32 {
                 return Err(crate::error::AptosError::transaction(
                     "simulate(): invalid MultiKey threshold",
                 ));
@@ -1358,11 +1359,12 @@ fn build_zero_signed_authenticator<A: Account>(
             chosen.truncate(threshold as usize);
             chosen.sort_by_key(|&(i, _)| i);
 
+            let bitmap_len = num_keys.div_ceil(8).max(1);
             let total_sig_bytes: usize = chosen
                 .iter()
                 .map(|&(_, variant)| zero_any_signature_len(variant).unwrap_or(0))
                 .sum();
-            let mut sig_bytes = Vec::with_capacity(1 + total_sig_bytes + 1 + 4);
+            let mut sig_bytes = Vec::with_capacity(1 + total_sig_bytes + 1 + bitmap_len);
             sig_bytes.push(threshold); // ULEB128(num_sigs); fits in 1 byte for n <= 32.
             let mut bitmap = [0u8; 4];
             for (i, variant) in chosen {
@@ -1376,9 +1378,11 @@ fn build_zero_signed_authenticator<A: Account>(
                 let bit = i % 8;
                 bitmap[byte] |= 0b1000_0000_u8 >> bit;
             }
-            // BitVec length prefix + 4-byte bitmap (MSB-first).
-            sig_bytes.push(4);
-            sig_bytes.extend_from_slice(&bitmap);
+            // Canonical BitVec length prefix + bitmap bytes (MSB-first), matching
+            // `MultiKeySignature::new_for_num_keys`.
+            #[allow(clippy::cast_possible_truncation)] // num_keys <= 32 => bitmap_len <= 4
+            sig_bytes.push(bitmap_len as u8);
+            sig_bytes.extend_from_slice(&bitmap[..bitmap_len]);
             Ok(TransactionAuthenticator::single_sender(
                 AccountAuthenticator::multi_key(pubkey_bytes, sig_bytes),
             ))
@@ -1994,7 +1998,7 @@ mod tests {
             panic!("expected AccountAuthenticator::MultiKey");
         };
         assert_eq!(public_key, account.public_key_bytes());
-        // signature = ULEB128(2) || two zero AnySignatures || ULEB128(4) || 4-byte bitmap.
+        // signature = ULEB128(2) || two zero AnySignatures || ULEB128(1) || 1-byte bitmap.
         // First zero AnySignature is for the Ed25519 key at index 0 (variant 0).
         // Second is for the Secp256k1 key at index 1 (variant 1).
         // No reason for them to share variants; this regression-guards
@@ -2005,6 +2009,12 @@ mod tests {
             signature[1 + 1 + 1 + 64],
             0x01,
             "second AnySignature variant (Secp256k1)"
+        );
+        let signed = account.sign_message(b"wire length parity").unwrap();
+        assert_eq!(
+            signature.len(),
+            signed.to_bytes().len(),
+            "simulated and signed MultiKeySignature must have identical wire byte length"
         );
     }
 
@@ -2728,6 +2738,11 @@ mod tests {
         let sim_multi_sig = crate::crypto::MultiKeySignature::from_bytes(signature).unwrap();
         let signed_multi_sig = account.sign_message(b"bitmap parity").unwrap();
         assert_eq!(
+            signature.len(),
+            signed_multi_sig.to_bytes().len(),
+            "simulated and signed MultiKeySignature must have identical wire byte length"
+        );
+        assert_eq!(
             sim_multi_sig.bitmap(),
             signed_multi_sig.bitmap(),
             "simulated and signed MultiKey bitmaps must select the same signer indices"
@@ -2797,6 +2812,11 @@ mod tests {
         let expected_indices: Vec<u8> = vec![0, 1, 2, 3, 4, 5, 6, 9, 10];
         let actual_indices: Vec<u8> = sim_sig.signatures().iter().map(|(i, _)| *i).collect();
         assert_eq!(actual_indices, expected_indices);
+        // 11 keys => canonical 2-byte BitVec (ULEB128(2) || 2 bitmap bytes).
+        assert_eq!(
+            signature.len(),
+            1 + 7 * (1 + 2 + 7856) + 2 * (1 + 2 + 2420) + 1 + 2
+        );
     }
 
     #[cfg(all(
@@ -2836,6 +2856,11 @@ mod tests {
         };
         let sim_sig = crate::crypto::MultiKeySignature::from_bytes(&signature).unwrap();
         let signed_sig = account.sign_message(b"three-tier parity").unwrap();
+        assert_eq!(
+            signature.len(),
+            signed_sig.to_bytes().len(),
+            "simulated and signed MultiKeySignature must have identical wire byte length"
+        );
         assert_eq!(sim_sig.bitmap(), signed_sig.bitmap());
         assert_eq!(
             sim_sig

@@ -597,10 +597,12 @@ impl Mnemonic {
 }
 
 /// Strictly parses a 5-segment hardened Aptos BIP-44 derivation path matching
-/// `^m/44'/637'/[0-9]+'/[0-9]+'/[0-9]+'$` with every index `< 2^31`.
+/// `^m/44'/637'/(0|[1-9][0-9]*)'/(0|[1-9][0-9]*)'/(0|[1-9][0-9]*)'$` with every
+/// index `< 2^31`.
 ///
 /// Rejects uppercase `M/`, `h` suffix, non-hardened segments, signed indices,
-/// wrong depth/purpose/coin type, and indices `>= 2^31`.
+/// leading-zero indices (such as `00'` or `01'`), wrong depth/purpose/coin
+/// type, and indices `>= 2^31`.
 #[cfg(feature = "ml-dsa-44")]
 pub(crate) fn parse_strict_aptos_hardened_path(path: &str) -> AptosResult<DerivationPath> {
     let segments: Vec<&str> = path.split('/').collect();
@@ -616,7 +618,10 @@ pub(crate) fn parse_strict_aptos_hardened_path(path: &str) -> AptosResult<Deriva
                 "ML-DSA-44 derivation requires hardened (') segments only; got '{seg}' in {path}"
             )));
         };
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        if digits.is_empty()
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+            || (digits.len() > 1 && digits.starts_with('0'))
+        {
             return Err(AptosError::KeyDerivation(format!(
                 "invalid numeric segment '{seg}' in derivation path: {path}"
             )));
@@ -1318,6 +1323,21 @@ mod tests {
             assert!(
                 matches!(err, AptosError::KeyDerivation(_)),
                 "expected KeyDerivation error for {invalid}, got {err:?}"
+            );
+        }
+
+        // Strict string path parser rejects leading-zero indices (00', 01', etc.).
+        for leading_zero in [
+            "m/44'/637'/00'/0'/0'",
+            "m/44'/637'/01'/0'/0'",
+            "m/44'/637'/0'/00'/0'",
+            "m/44'/637'/0'/0'/00'",
+            "m/044'/637'/0'/0'/0'",
+        ] {
+            let err = parse_strict_aptos_hardened_path(leading_zero).unwrap_err();
+            assert!(
+                matches!(err, AptosError::KeyDerivation(_)),
+                "expected KeyDerivation error for {leading_zero}, got {err:?}"
             );
         }
     }

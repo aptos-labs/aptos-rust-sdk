@@ -136,9 +136,14 @@ impl MlDsa44PrivateKey {
     ///
     /// Returns an error if the format is invalid or the key bytes are invalid.
     pub fn from_aip80(s: &str) -> AptosResult<Self> {
-        const PREFIX: &str = "ml-dsa-44-priv-";
-        if let Some(hex_part) = s.strip_prefix(PREFIX) {
-            Self::from_hex(hex_part)
+        const PREFIX: &str = "ml-dsa-44-priv-0x";
+        if let Some(hex_body) = s.strip_prefix(PREFIX) {
+            if hex_body.starts_with("0x") || hex_body.starts_with("0X") {
+                return Err(AptosError::InvalidPrivateKey(format!(
+                    "invalid AIP-80 format: duplicate hex prefix after '{PREFIX}'"
+                )));
+            }
+            Self::from_hex(hex_body)
         } else {
             Err(AptosError::InvalidPrivateKey(format!(
                 "invalid AIP-80 format: expected prefix '{PREFIX}'"
@@ -330,9 +335,14 @@ impl MlDsa44PublicKey {
     ///
     /// Returns an error if the format is invalid or the key bytes are invalid.
     pub fn from_aip80(s: &str) -> AptosResult<Self> {
-        const PREFIX: &str = "ml-dsa-44-pub-";
-        if let Some(hex_part) = s.strip_prefix(PREFIX) {
-            Self::from_hex(hex_part)
+        const PREFIX: &str = "ml-dsa-44-pub-0x";
+        if let Some(hex_body) = s.strip_prefix(PREFIX) {
+            if hex_body.starts_with("0x") || hex_body.starts_with("0X") {
+                return Err(AptosError::InvalidPublicKey(format!(
+                    "invalid AIP-80 format: duplicate hex prefix after '{PREFIX}'"
+                )));
+            }
+            Self::from_hex(hex_body)
         } else {
             Err(AptosError::InvalidPublicKey(format!(
                 "invalid AIP-80 format: expected prefix '{PREFIX}'"
@@ -532,9 +542,14 @@ impl MlDsa44Signature {
     /// [`AptosError::Hex`] on invalid hex, or
     /// [`AptosError::InvalidSignature`] if not exactly 2,420 bytes.
     pub fn from_aip80(s: &str) -> AptosResult<Self> {
-        const PREFIX: &str = "ml-dsa-44-sig-";
-        if let Some(hex_part) = s.strip_prefix(PREFIX) {
-            Self::from_hex(hex_part)
+        const PREFIX: &str = "ml-dsa-44-sig-0x";
+        if let Some(hex_body) = s.strip_prefix(PREFIX) {
+            if hex_body.starts_with("0x") || hex_body.starts_with("0X") {
+                return Err(AptosError::InvalidSignature(format!(
+                    "invalid AIP-80 format: duplicate hex prefix after '{PREFIX}'"
+                )));
+            }
+            Self::from_hex(hex_body)
         } else {
             Err(AptosError::InvalidSignature(format!(
                 "invalid AIP-80 format: expected prefix '{PREFIX}'"
@@ -714,12 +729,29 @@ mod tests {
         );
         assert!(MlDsa44PrivateKey::from_aip80("ed25519-priv-0x01").is_err());
         assert!(MlDsa44PrivateKey::from_aip80("slh-dsa-sha2-128s-priv-0x01").is_err());
+        // Strict AIP-80 requires literal lowercase `0x` immediately after the prefix.
+        let priv_hex_bare = aip80.strip_prefix("ml-dsa-44-priv-0x").unwrap();
+        assert!(MlDsa44PrivateKey::from_aip80(&format!("ml-dsa-44-priv-{priv_hex_bare}")).is_err());
+        assert!(
+            MlDsa44PrivateKey::from_aip80(&format!("ml-dsa-44-priv-0X{priv_hex_bare}")).is_err()
+        );
+        assert!(
+            MlDsa44PrivateKey::from_aip80(&format!("ml-dsa-44-priv-0x0x{priv_hex_bare}")).is_err()
+        );
+        assert!(MlDsa44PrivateKey::from_aip80(&format!(" {aip80}")).is_err());
+        assert!(MlDsa44PrivateKey::from_aip80(&format!("{aip80} ")).is_err());
 
         let public_key = &fixture().public_key;
         let aip80 = public_key.to_aip80();
         assert!(aip80.starts_with("ml-dsa-44-pub-0x"));
         assert_eq!(MlDsa44PublicKey::from_aip80(&aip80).unwrap(), *public_key);
         assert!(MlDsa44PublicKey::from_aip80("ml-dsa-44-priv-0x00").is_err());
+        let pub_hex_bare = aip80.strip_prefix("ml-dsa-44-pub-0x").unwrap();
+        assert!(MlDsa44PublicKey::from_aip80(&format!("ml-dsa-44-pub-{pub_hex_bare}")).is_err());
+        assert!(MlDsa44PublicKey::from_aip80(&format!("ml-dsa-44-pub-0X{pub_hex_bare}")).is_err());
+        assert!(
+            MlDsa44PublicKey::from_aip80(&format!("ml-dsa-44-pub-0x0x{pub_hex_bare}")).is_err()
+        );
     }
 
     #[test]
@@ -847,6 +879,13 @@ mod tests {
         let wrong_prefix = aip80.replacen("-sig-", "-pub-", 1);
         assert!(MlDsa44Signature::from_aip80(&wrong_prefix).is_err());
         assert!(MlDsa44Signature::from_aip80("ml-dsa-44-sig-0x00").is_err());
+        // Strict AIP-80 requires literal lowercase `0x` immediately after the prefix.
+        let sig_hex_bare = aip80.strip_prefix("ml-dsa-44-sig-0x").unwrap();
+        assert!(MlDsa44Signature::from_aip80(&format!("ml-dsa-44-sig-{sig_hex_bare}")).is_err());
+        assert!(MlDsa44Signature::from_aip80(&format!("ml-dsa-44-sig-0X{sig_hex_bare}")).is_err());
+        assert!(
+            MlDsa44Signature::from_aip80(&format!("ml-dsa-44-sig-0x0x{sig_hex_bare}")).is_err()
+        );
     }
 
     #[test]
