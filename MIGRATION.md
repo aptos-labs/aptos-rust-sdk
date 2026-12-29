@@ -31,7 +31,7 @@ rustflags = ["--cfg", "tokio_unstable"]
 ```toml
 # Cargo.toml
 [dependencies]
-aptos-sdk = "0.9.0"
+aptos-sdk = "0.10.0"
 ```
 
 No `.cargo/config.toml` or patches required.
@@ -554,13 +554,13 @@ The new SDK uses feature flags for modular compilation. Only include what you ne
 ```toml
 [dependencies]
 # Default features (recommended for most users)
-aptos-sdk = "0.9.0"
+aptos-sdk = "0.10.0"
 
 # Minimal configuration (smaller binary)
-aptos-sdk = { version = "0.9.0", default-features = false, features = ["ed25519"] }
+aptos-sdk = { version = "0.10.0", default-features = false, features = ["ed25519"] }
 
 # Full features
-aptos-sdk = { version = "0.9.0", features = ["full"] }
+aptos-sdk = { version = "0.10.0", features = ["full"] }
 ```
 
 ### Available Features
@@ -570,10 +570,12 @@ aptos-sdk = { version = "0.9.0", features = ["full"] }
 | `ed25519` | Yes | Ed25519 signature scheme |
 | `secp256k1` | Yes | Secp256k1 ECDSA (Ethereum-compatible) |
 | `secp256r1` | Yes | Secp256r1/P-256 ECDSA (WebAuthn/passkey) |
+| `ml-dsa-44` | Yes | FIPS 204 ML-DSA-44 post-quantum signatures |
 | `mnemonic` | Yes | BIP-39 mnemonic phrase support |
 | `indexer` | Yes | GraphQL indexer client |
 | `faucet` | Yes | Testnet faucet integration |
 | `bls` | No | BLS12-381 signatures |
+| `slh-dsa-sha2-128s` | No | SLH-DSA-SHA2-128s post-quantum signatures (AIP-137) |
 | `macros` | No | Proc macros for type-safe contract bindings |
 
 ### Reducing Binary Size
@@ -582,7 +584,7 @@ For minimal binary size, disable default features:
 
 ```toml
 [dependencies]
-aptos-sdk = { version = "0.9.0", default-features = false, features = ["ed25519", "faucet"] }
+aptos-sdk = { version = "0.10.0", default-features = false, features = ["ed25519", "faucet"] }
 ```
 
 ---
@@ -631,7 +633,7 @@ Enable the required feature in `Cargo.toml`:
 
 ```toml
 [dependencies]
-aptos-sdk = { version = "0.9.0", features = ["ed25519", "secp256k1", "faucet"] }
+aptos-sdk = { version = "0.10.0", features = ["ed25519", "secp256k1", "faucet"] }
 ```
 
 **"Cannot find `CoinClient`/`FaucetClient`"**
