@@ -5,7 +5,7 @@ A user-friendly, idiomatic Rust SDK for the Aptos blockchain with feature parity
 ## Features
 
 - **Full Blockchain Interaction**: Connect, explore, and interact with the Aptos blockchain
-- **Multiple Signature Schemes**: Ed25519, Secp256k1, Secp256r1 (P-256), and BLS12-381
+- **Multiple Signature Schemes**: Ed25519, Secp256k1, Secp256r1 (P-256), ML-DSA-44 (post-quantum, FIPS 204), BLS12-381, and SLH-DSA-SHA2-128s (post-quantum, opt-in)
 - **Transaction Building**: Fluent builder pattern for constructing transactions
 - **Account Management**: Single-key and multi-sig accounts
 - **Type Safety**: Strong Rust type system for Move contract interactions
@@ -17,7 +17,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-aptos-sdk = "0.9.0"
+aptos-sdk = "0.10.0"
 ```
 
 Basic usage:
@@ -50,10 +50,12 @@ async fn main() -> anyhow::Result<()> {
 | `ed25519` | ✓ | Ed25519 signature scheme |
 | `secp256k1` | ✓ | Secp256k1 ECDSA signatures |
 | `secp256r1` | ✓ | Secp256r1 (P-256) ECDSA signatures |
+| `ml-dsa-44` | ✓ | FIPS 204 ML-DSA-44 post-quantum signatures |
 | `mnemonic` | ✓ | BIP-39 mnemonic phrase support for key derivation |
 | `indexer` | ✓ | GraphQL indexer client |
 | `faucet` | ✓ | Faucet integration for testnets |
 | `bls` | | BLS12-381 signatures |
+| `slh-dsa-sha2-128s` | | SLH-DSA-SHA2-128s post-quantum signatures (AIP-137) |
 | `macros` | | Procedural macros for type-safe contract bindings |
 | `full` | | Enable all features |
 
@@ -63,7 +65,7 @@ For the smallest possible binary:
 
 ```toml
 [dependencies]
-aptos-sdk = { version = "0.9.0", default-features = false, features = ["ed25519"] }
+aptos-sdk = { version = "0.10.0", default-features = false, features = ["ed25519"] }
 ```
 
 ### Full Build
@@ -72,7 +74,7 @@ For all features:
 
 ```toml
 [dependencies]
-aptos-sdk = { version = "0.9.0", features = ["full"] }
+aptos-sdk = { version = "0.10.0", features = ["full"] }
 ```
 
 ## Examples

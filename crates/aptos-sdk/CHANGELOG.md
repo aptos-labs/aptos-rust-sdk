@@ -7,12 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [unreleased]
 
+## [0.10.0] - 2026-12-29
+
 ### Added
 - FIPS 204 ML-DSA-44 post-quantum signature support behind the `ml-dsa-44`
   feature (enabled in `default` and `full`), matching `aptos-core`'s wire
   format (`AnyPublicKey::MlDsa44 = 6`, `AnySignature::MlDsa44 = 5`, 32-byte
   seed private key, 1,312-byte public key, 2,420-byte signature, AIP-80
-  `ml-dsa-44-{priv,pub,sig}-` prefixes):
+  `ml-dsa-44-{priv,pub,sig}-0x...` prefixes with strict lowercase `0x`
+  validation):
   - `MlDsa44PrivateKey`, `MlDsa44PublicKey`, `MlDsa44Signature`,
     `MlDsa44Account` (SingleKey), `AnyAccount::MlDsa44`, and
     `AnyPrivateKey::MlDsa44` inside `MultiKeyAccount`.
@@ -26,31 +29,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `DerivationPath::aptos_ml_dsa_44`, `Mnemonic::derive_ml_dsa_44_key`,
     `Mnemonic::derive_ml_dsa_44_key_at_path`, `MlDsa44Account::from_mnemonic`,
     and `MlDsa44Account::from_mnemonic_with_path`, enforcing strict 5-segment
-    hardened `m/44'/637'/a'/c'/i'` paths).
+    hardened `m/44'/637'/a'/c'/i'` paths without leading-zero indices).
 
-### Fixed
-- Decoding a `SingleKey` (or `MultiKey`) `AccountAuthenticator` from BCS now
-  enforces aptos-core's exact key/signature lengths: Ed25519 32 / 64 bytes,
-  secp256k1 65 / 64, secp256r1 public key 65 and `WebAuthn` ECDSA signature
-  64, SLH-DSA-SHA2-128s 32 / 7,856. Wrong-length material used to decode
-  successfully even though the chain cannot parse it.
-- `MultiKeyAccount::sign_message` (and so `Account::sign`,
-  `sign_transaction` and the high-level signing helpers) now signs with the
-  owned non-SLH-DSA keys first, then SLH-DSA keys (signers sorted by index),
-  instead of the first `threshold` owned keys. Accounts that
-  `MultiKeyAccount::new` accepts because *some* signing set fits in 64 KiB
-  (e.g. 9 SLH keys + 1 Ed25519 key, threshold 9) can now actually sign, and
-  signatures are smaller and faster when cheaper keys are available.
-- `AccountAuthenticator::for_simulate_endpoint` (MultiKey) now keeps the
-  original `BitVec` length when zeroing signatures, so simulated
-  transactions are the same size as the real ones (a 1-of-2 Ed25519
-  signature used to grow from 69 to 72 bytes).
-- `MultiKeySignature::from_bytes` now accepts `BitVec`s of up to 8,192 bytes
-  like aptos-core, provided no bit at index 32 or above is set, and
-  re-serializes them byte-for-byte. It used to reject `BitVec`s longer than
-  4 bytes that the chain accepts.
+### Changed
+- **Breaking**: Added `AnyAccount::MlDsa44` and `AnyPrivateKey::MlDsa44` behind
+  the default-enabled `ml-dsa-44` feature. Downstream callers matching
+  exhaustively on `AnyAccount` or `AnyPrivateKey` with default features must
+  handle the new `MlDsa44` variant (or opt out of `ml-dsa-44` via
+  `default-features = false`). `AnyPublicKeyVariant::MlDsa44` and
+  `AnySignatureVariant::MlDsa44` are added to `#[non_exhaustive]` enums.
+- `MultiKeyAccount` signer selection and `Aptos::simulate` now both select the
+  `threshold` keys with the smallest signature size (`classical < ML-DSA-44 <
+  SLH-DSA`, tie-breaking by ascending index) and emit canonical `BitVec` length
+  (`ceil(num_keys / 8)`), and the 64 KiB `MultiKeyAccount` size guard accounts
+  for exact 66-byte classical `AnySignature` BCS sizes and `BitVec` framing.
 
-## [0.9.0] - 2026-12-08
+## [0.9.0] - 2026-12-16
 
 ### Added
 - `MultiKeySignature::new_for_num_keys(signatures, num_keys)`, which
@@ -161,8 +155,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pinned to 1.95), so downstream consumers on Rust 1.95+ are
   unaffected; contributors will pick up 1.99.1 automatically via
   rustup on their next build.
+- Raised the workspace `serde` floor to `1.0.230` (and updated `serde`,
+  `serde_core`, `serde_derive`, and `ecdsa` `0.17.1` in `Cargo.lock`) to
+  move off yanked upstream releases.
 
 ### Fixed
+- Decoding a `SingleKey` (or `MultiKey`) `AccountAuthenticator` from BCS now
+  enforces aptos-core's exact key/signature lengths: Ed25519 32 / 64 bytes,
+  secp256k1 65 / 64, secp256r1 public key 65 and `WebAuthn` ECDSA signature
+  64, SLH-DSA-SHA2-128s 32 / 7,856. Wrong-length material used to decode
+  successfully even though the chain cannot parse it.
+- `MultiKeyAccount::sign_message` (and so `Account::sign`,
+  `sign_transaction` and the high-level signing helpers) now signs with the
+  owned non-SLH-DSA keys first, then SLH-DSA keys (signers sorted by index),
+  instead of the first `threshold` owned keys. Accounts that
+  `MultiKeyAccount::new` accepts because *some* signing set fits in 64 KiB
+  (e.g. 9 SLH keys + 1 Ed25519 key, threshold 9) can now actually sign, and
+  signatures are smaller and faster when cheaper keys are available.
+- `AccountAuthenticator::for_simulate_endpoint` (MultiKey) now keeps the
+  original `BitVec` length when zeroing signatures, so simulated
+  transactions are the same size as the real ones (a 1-of-2 Ed25519
+  signature used to grow from 69 to 72 bytes).
 - `Aptos::sign_and_submit`, `sign_submit_and_wait`,
   `sign_and_submit_orderless`, `sign_submit_and_wait_orderless`,
   `transfer_apt`, `transfer_coin`, `transfer_fungible_asset`,
@@ -197,11 +210,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and it rejected chain-produced signatures whose `BitVec` is shorter than
   4 bytes (aptos-core encodes `ceil(num_keys / 8)` bytes, e.g. 1 byte for
   <= 8 keys) with "expected BCS BitVec length prefix = 4". It now parses
-  forward, accepts a 1-4 byte `BitVec` and keeps its length on
-  re-serialization, and rejects trailing bytes, `BitVec`s longer than
-  4 bytes, and SLH-DSA-SHA2-128s signatures that are not exactly 7,856
-  bytes. `MultiKeySignature::new` still writes a 4-byte `BitVec`
-  (unchanged bytes); `MultiKeyAccount` signing now writes
+  forward, accepts `BitVec`s of up to 8,192 bytes like aptos-core (provided
+  no bit at index 32 or above is set) and re-serializes them byte-for-byte,
+  and rejects trailing bytes and SLH-DSA-SHA2-128s signatures that are not
+  exactly 7,856 bytes. `MultiKeySignature::new` still writes a 4-byte
+  `BitVec` (unchanged bytes); `MultiKeyAccount` signing now writes
   `ceil(num_keys / 8)` bytes (see "Changed" above).
 - `ULEB128` lengths in `AnyPublicKey::from_bcs_bytes`,
   `AnySignature::from_bcs_bytes`, `MultiKeyPublicKey::from_bytes` and
@@ -894,6 +907,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - This SDK is independent of `aptos-core` for faster compilation
 - Minimum Supported Rust Version (MSRV): 1.90
 
+[0.10.0]: https://github.com/aptos-labs/aptos-rust-sdk/releases/tag/sdk-v0.10.0
 [0.9.0]: https://github.com/aptos-labs/aptos-rust-sdk/releases/tag/sdk-v0.9.0
 [0.8.1]: https://github.com/aptos-labs/aptos-rust-sdk/releases/tag/sdk-v0.8.1
 [0.8.0]: https://github.com/aptos-labs/aptos-rust-sdk/releases/tag/sdk-v0.8.0
