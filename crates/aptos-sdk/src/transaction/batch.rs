@@ -41,8 +41,13 @@ use crate::transaction::{
     builder::sign_transaction,
 };
 use crate::types::{AccountAddress, ChainId};
-use futures::future::join_all;
+use futures::{StreamExt, stream};
 use std::time::Duration;
+
+/// The number of transactions of a batch that are in flight at the same time in
+/// [`SignedTransactionBatch::submit_all`] and
+/// [`SignedTransactionBatch::submit_and_wait_all`].
+pub const MAX_CONCURRENT_TRANSACTIONS: usize = 32;
 
 /// Result of a single transaction in a batch.
 #[derive(Debug)]
@@ -326,75 +331,92 @@ impl SignedTransactionBatch {
         self.transactions.is_empty()
     }
 
-    /// Submits all transactions in parallel.
+    /// Submits all transactions in parallel, up to [`MAX_CONCURRENT_TRANSACTIONS`]
+    /// at a time and lowest sequence number first.
     ///
-    /// Returns immediately after submission without waiting for confirmation.
+    /// Returns after submission without waiting for confirmation.
     pub async fn submit_all(self, client: &FullnodeClient) -> Vec<BatchTransactionResult> {
-        let futures: Vec<_> = self
-            .transactions
-            .into_iter()
-            .enumerate()
-            .map(|(index, txn)| {
-                let client = client.clone();
-                async move {
-                    let result = client.submit_transaction(&txn).await;
-                    BatchTransactionResult {
-                        index,
-                        transaction: txn,
-                        result: result.map(|resp| BatchTransactionStatus::Pending {
-                            hash: resp.data.hash.to_string(),
-                        }),
-                    }
-                }
-            })
-            .collect();
-
-        join_all(futures).await
+        self.run_all(|txn| {
+            let client = client.clone();
+            async move {
+                let result = submit_single(&client, &txn).await;
+                (txn, result)
+            }
+        })
+        .await
     }
 
     /// Submits all transactions in parallel and waits for confirmation.
     ///
-    /// Each transaction is submitted and then waited on independently.
+    /// Each transaction is submitted and then waited on independently, up to
+    /// [`MAX_CONCURRENT_TRANSACTIONS`] at a time and lowest sequence number first.
+    /// `timeout` applies to each transaction.
+    ///
+    /// A transaction that was committed but failed is reported as
+    /// [`BatchTransactionStatus::Confirmed`] with `success: false`, not as an error:
+    /// it used gas and a sequence number. Check for failures with
+    /// [`BatchTransactionStatus::is_success`] or [`BatchSummary`].
     pub async fn submit_and_wait_all(
         self,
         client: &FullnodeClient,
         timeout: Option<Duration>,
     ) -> Vec<BatchTransactionResult> {
-        let futures: Vec<_> = self
-            .transactions
-            .into_iter()
-            .enumerate()
-            .map(|(index, txn)| {
-                let client = client.clone();
-                async move {
-                    let result = submit_and_wait_single(&client, &txn, timeout).await;
-                    BatchTransactionResult {
-                        index,
-                        transaction: txn,
-                        result,
-                    }
-                }
-            })
-            .collect();
+        self.run_all(|txn| {
+            let client = client.clone();
+            async move {
+                let result = submit_and_wait_single(&client, &txn, timeout).await;
+                (txn, result)
+            }
+        })
+        .await
+    }
 
-        join_all(futures).await
+    /// Runs `operation` for every transaction with limited concurrency, returning the
+    /// results in order.
+    async fn run_all<F, Fut>(self, operation: F) -> Vec<BatchTransactionResult>
+    where
+        F: Fn(SignedTransaction) -> Fut,
+        Fut: Future<
+            Output = (
+                SignedTransaction,
+                Result<BatchTransactionStatus, AptosError>,
+            ),
+        >,
+    {
+        let operations: Vec<_> = self.transactions.into_iter().map(operation).collect();
+        stream::iter(operations)
+            .buffered(MAX_CONCURRENT_TRANSACTIONS)
+            .enumerate()
+            .map(|(index, (transaction, result))| BatchTransactionResult {
+                index,
+                transaction,
+                result,
+            })
+            .collect()
+            .await
     }
 
     /// Submits transactions sequentially (one at a time).
     ///
     /// This is slower but may be needed if transactions depend on each other.
+    ///
+    /// Stops at the first transaction that cannot be submitted, because the later
+    /// sequence numbers could not be executed without it. The result of that
+    /// transaction is the last one returned, and the remaining ones were not sent.
     pub async fn submit_sequential(self, client: &FullnodeClient) -> Vec<BatchTransactionResult> {
         let mut results = Vec::with_capacity(self.transactions.len());
 
-        for (index, txn) in self.transactions.into_iter().enumerate() {
-            let result = client.submit_transaction(&txn).await;
+        for (index, transaction) in self.transactions.into_iter().enumerate() {
+            let result = submit_single(client, &transaction).await;
+            let stop = result.is_err();
             results.push(BatchTransactionResult {
                 index,
-                transaction: txn,
-                result: result.map(|resp| BatchTransactionStatus::Pending {
-                    hash: resp.data.hash.to_string(),
-                }),
+                transaction,
+                result,
             });
+            if stop {
+                break;
+            }
         }
 
         results
@@ -403,6 +425,10 @@ impl SignedTransactionBatch {
     /// Submits transactions sequentially and waits for each to complete.
     ///
     /// This ensures each transaction is confirmed before submitting the next.
+    ///
+    /// Stops at the first transaction that is not confirmed or whose execution failed
+    /// ([`BatchTransactionStatus::Confirmed`] with `success: false`). Its result is the
+    /// last one returned, and the remaining transactions were not sent.
     pub async fn submit_and_wait_sequential(
         self,
         client: &FullnodeClient,
@@ -410,16 +436,15 @@ impl SignedTransactionBatch {
     ) -> Vec<BatchTransactionResult> {
         let mut results = Vec::with_capacity(self.transactions.len());
 
-        for (index, txn) in self.transactions.into_iter().enumerate() {
-            let result = submit_and_wait_single(client, &txn, timeout).await;
+        for (index, transaction) in self.transactions.into_iter().enumerate() {
+            let result = submit_and_wait_single(client, &transaction, timeout).await;
+            let stop = !matches!(&result, Ok(status) if status.is_success());
             results.push(BatchTransactionResult {
                 index,
-                transaction: txn.clone(),
+                transaction,
                 result,
             });
-
-            // Stop on first failure if sequential
-            if results.last().is_some_and(|r| r.result.is_err()) {
+            if stop {
                 break;
             }
         }
@@ -428,20 +453,26 @@ impl SignedTransactionBatch {
     }
 }
 
+/// Helper to submit a single transaction.
+async fn submit_single(
+    client: &FullnodeClient,
+    txn: &SignedTransaction,
+) -> Result<BatchTransactionStatus, AptosError> {
+    let response = client.submit_transaction(txn).await?;
+    Ok(BatchTransactionStatus::Pending {
+        hash: response.data.hash.to_string(),
+    })
+}
+
 /// Helper to submit and wait for a single transaction.
 async fn submit_and_wait_single(
     client: &FullnodeClient,
     txn: &SignedTransaction,
     timeout: Option<Duration>,
 ) -> Result<BatchTransactionStatus, AptosError> {
-    let response = client.submit_and_wait(txn, timeout).await?;
-    let data = response.into_inner();
+    let hash = client.submit_transaction(txn).await?.data.hash;
+    let data = client.wait_for_commit(&hash, timeout).await?.into_inner();
 
-    let hash = data
-        .get("hash")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
     let success = data
         .get("success")
         .and_then(serde_json::Value::as_bool)
@@ -458,7 +489,7 @@ async fn submit_and_wait_single(
         .unwrap_or(0);
 
     Ok(BatchTransactionStatus::Confirmed {
-        hash,
+        hash: hash.to_string(),
         success,
         version,
         gas_used,
@@ -613,8 +644,9 @@ impl<'a> BatchOperations<'a> {
     ///
     /// # Errors
     ///
-    /// Returns an error if building the batch fails (e.g., fetching sequence number or gas price),
-    /// signing the batch fails, or any transaction submission/waiting fails.
+    /// Returns an error if building the batch fails (e.g., fetching sequence number or gas price)
+    /// or signing the batch fails. The outcome of each transaction is in its result; see
+    /// [`SignedTransactionBatch::submit_and_wait_all`].
     pub async fn submit_and_wait<A: Account>(
         &self,
         account: &A,
@@ -629,8 +661,9 @@ impl<'a> BatchOperations<'a> {
     ///
     /// # Errors
     ///
-    /// Returns an error if any transfer payload creation fails (e.g., invalid recipient address),
-    /// building the batch fails, or submitting/waiting for transactions fails.
+    /// Returns an error if any transfer payload creation fails (e.g., invalid recipient address)
+    /// or building the batch fails. The outcome of each transfer is in its result; see
+    /// [`SignedTransactionBatch::submit_and_wait_all`].
     pub async fn transfer_apt<A: Account>(
         &self,
         sender: &A,
@@ -1721,5 +1754,123 @@ mod tests {
             r.result.as_ref().unwrap(),
             BatchTransactionStatus::Confirmed { success: true, .. }
         )));
+    }
+
+    /// Mounts a node that accepts every transaction and reports it as committed but
+    /// failed.
+    async fn mount_failed_execution(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/v1/transactions"))
+            .respond_with(ResponseTemplate::new(202).set_body_json(pending_txn_response()))
+            .mount(server)
+            .await;
+        let mut committed = committed_txn_response();
+        committed["success"] = false.into();
+        committed["vm_status"] = "Move abort in 0x1::coin: 0x1".into();
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/v1/transactions/by_hash/0x[0-9a-f]+$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(committed))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn test_failed_execution_keeps_hash_and_gas() {
+        let server = MockServer::start().await;
+        mount_failed_execution(&server).await;
+        let client = create_mock_client(&server);
+        let batch = SignedTransactionBatch::new(vec![create_dummy_signed_txn(); 2]);
+        let results = batch.submit_and_wait_all(&client, None).await;
+
+        assert_eq!(results.len(), 2);
+        for result in &results {
+            let status = result.result.as_ref().unwrap();
+            assert!(status.is_failed());
+            assert!(status.hash().unwrap().ends_with("01"));
+            assert!(matches!(
+                status,
+                BatchTransactionStatus::Confirmed {
+                    success: false,
+                    version: 12345,
+                    gas_used: 500,
+                    ..
+                }
+            ));
+        }
+        let summary = BatchSummary::from_results(&results);
+        assert_eq!(summary.failed, 2);
+        assert_eq!(summary.total_gas_used, 1000);
+    }
+
+    #[tokio::test]
+    async fn test_submit_and_wait_sequential_stops_on_failed_execution() {
+        let server = MockServer::start().await;
+        mount_failed_execution(&server).await;
+        let client = create_mock_client(&server);
+        let batch = SignedTransactionBatch::new(vec![create_dummy_signed_txn(); 2]);
+        let results = batch.submit_and_wait_sequential(&client, None).await;
+
+        assert_eq!(results.len(), 1);
+        assert!(results[0].result.as_ref().unwrap().is_failed());
+    }
+
+    #[tokio::test]
+    async fn test_submit_sequential_stops_on_failure() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/transactions"))
+            .respond_with(ResponseTemplate::new(202).set_body_json(pending_txn_response()))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/transactions"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "message": "Invalid transaction",
+                "error_code": "vm_error"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = create_mock_client(&server);
+        let batch = SignedTransactionBatch::new(vec![create_dummy_signed_txn(); 4]);
+        let results = batch.submit_sequential(&client).await;
+
+        assert_eq!(results.len(), 2);
+        assert!(results[0].result.is_ok());
+        assert!(results[1].result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_parallel_operations_are_bounded_and_ordered() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let count = MAX_CONCURRENT_TRANSACTIONS * 2 + 1;
+        let batch = SignedTransactionBatch::new(vec![create_dummy_signed_txn(); count]);
+        let (running, peak, started) = (
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        );
+        let results = batch
+            .run_all(|txn| async {
+                let order = started.fetch_add(1, Ordering::Relaxed);
+                let now = running.fetch_add(1, Ordering::Relaxed) + 1;
+                peak.fetch_max(now, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+                running.fetch_sub(1, Ordering::Relaxed);
+                let hash = order.to_string();
+                (txn, Ok(BatchTransactionStatus::Pending { hash }))
+            })
+            .await;
+
+        assert_eq!(peak.into_inner(), MAX_CONCURRENT_TRANSACTIONS);
+        assert_eq!(results.len(), count);
+        for (i, result) in results.iter().enumerate() {
+            assert_eq!(result.index, i);
+            let status = result.result.as_ref().unwrap();
+            assert_eq!(status.hash(), Some(i.to_string().as_str()));
+        }
     }
 }

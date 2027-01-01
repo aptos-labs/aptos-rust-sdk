@@ -51,6 +51,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   signature, and transaction and multi-key verification no longer accept one.
   The chain only accepts secp256r1 signatures inside a `WebAuthn` assertion.
   `AnyPublicKey::verify` still accepts both, for off-chain use.
+- **Breaking:** a batch transaction that was committed but failed is reported as
+  `Ok(BatchTransactionStatus::Confirmed { success: false, .. })` instead of
+  `Err(AptosError::ExecutionFailed)`, which had lost its hash, version and gas.
+  Use `is_success()` or `BatchSummary` to check for failures, not `is_err()`; look
+  up the hash for the reason.
+- `submit_sequential` stops at the first transaction that cannot be submitted, as
+  `submit_and_wait_sequential` does. The later ones could not execute without it.
+  The results then have fewer entries than the batch.
+- `submit_all` and `submit_and_wait_all` have at most 32 transactions in flight
+  (`transaction::batch::MAX_CONCURRENT_TRANSACTIONS`) instead of all of them.
 
 ### Fixed
 - `AptosConfig::with_api_key` had no effect: requests were sent without the key
@@ -91,6 +101,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   status containing `INSUFFICIENT` or `NOT_ENOUGH`, such as an AMM's
   `EINSUFFICIENT_LIQUIDITY`, was reported as an insufficient balance.
 - `VmError::abort_code` is filled in. It was always `None` for real aborts.
+- `BatchSummary::total_gas_used` includes the gas of failed transactions.
 
 ### Security
 - Error responses from the indexer are read with a size limit. They were missed

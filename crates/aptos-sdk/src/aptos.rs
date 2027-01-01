@@ -1190,8 +1190,9 @@ impl Aptos {
     ///
     /// # Errors
     ///
-    /// Returns an error if building any transaction fails, signing fails, submission fails,
-    /// any transaction times out waiting for commitment, or any transaction execution fails.
+    /// Returns an error if building or signing any transaction fails. Whether each
+    /// transaction was submitted, committed, and successful is in its result; see
+    /// [`SignedTransactionBatch::submit_and_wait_all`](crate::transaction::SignedTransactionBatch::submit_and_wait_all).
     pub async fn submit_batch_and_wait<A: Account>(
         &self,
         account: &A,
@@ -1222,8 +1223,9 @@ impl Aptos {
     ///
     /// # Errors
     ///
-    /// Returns an error if building any transfer payload fails, signing fails, submission fails,
-    /// any transaction times out, or any transaction execution fails.
+    /// Returns an error if building any transfer payload fails or signing fails. The
+    /// outcome of each transfer is in its result; see
+    /// [`SignedTransactionBatch::submit_and_wait_all`](crate::transaction::SignedTransactionBatch::submit_and_wait_all).
     pub async fn batch_transfer_apt<A: Account>(
         &self,
         sender: &A,
