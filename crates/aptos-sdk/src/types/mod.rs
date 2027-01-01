@@ -18,8 +18,8 @@ pub use events::{
 };
 pub use hash::{HASH_LENGTH, HashValue};
 pub use move_types::{
-    EntryFunctionId, Identifier, MoveModuleId, MoveResource, MoveStruct, MoveStructTag, MoveType,
-    MoveValue, StructTag, TypeTag,
+    EntryFunctionId, FunctionTag, Identifier, MoveModuleId, MoveResource, MoveStruct,
+    MoveStructTag, MoveType, MoveValue, StructTag, TypeTag,
 };
 pub use resources::{
     APT_COIN_STORE_TYPE, AccountResource, CoinInfo, CoinStoreResource, CollectionData,

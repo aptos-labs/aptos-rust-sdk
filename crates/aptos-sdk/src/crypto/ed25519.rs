@@ -4,11 +4,13 @@
 
 use crate::crypto::traits::{PublicKey, Signature, Signer, Verifier};
 use crate::error::{AptosError, AptosResult};
-use ed25519_dalek::{Signer as DalekSigner, Verifier as DalekVerifier};
+use ed25519_dalek::Signer as DalekSigner;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use zeroize::Zeroize;
 
+/// Prefix of a private key in AIP-80 format.
+const AIP80_PRIVATE_KEY_PREFIX: &str = "ed25519-priv-";
 /// Ed25519 private key length in bytes.
 pub const ED25519_PRIVATE_KEY_LENGTH: usize = 32;
 /// Ed25519 public key length in bytes.
@@ -73,14 +75,26 @@ impl Ed25519PrivateKey {
         Ok(Self { inner: signing_key })
     }
 
-    /// Creates a private key from a hex string.
+    /// Creates a private key from a hex string, with or without a `0x` prefix.
+    ///
+    /// Also accepts the AIP-80 format (`ed25519-priv-0x...`). A key with the AIP-80
+    /// prefix of another key type is rejected.
     ///
     /// # Errors
     ///
     /// Returns [`AptosError::Hex`] if the hex string is invalid.
     /// Returns [`AptosError::InvalidPrivateKey`] if the decoded bytes are not exactly 32 bytes.
     pub fn from_hex(hex_str: &str) -> AptosResult<Self> {
-        let bytes = const_hex::decode(hex_str)?;
+        Self::from_unprefixed_hex(
+            hex_str
+                .strip_prefix(AIP80_PRIVATE_KEY_PREFIX)
+                .unwrap_or(hex_str),
+        )
+    }
+
+    fn from_unprefixed_hex(hex_str: &str) -> AptosResult<Self> {
+        // The decoded bytes are secret: wipe the intermediate buffer.
+        let bytes = zeroize::Zeroizing::new(const_hex::decode(hex_str)?);
         Self::from_bytes(&bytes)
     }
 
@@ -102,12 +116,11 @@ impl Ed25519PrivateKey {
     /// ).unwrap();
     /// ```
     pub fn from_aip80(s: &str) -> AptosResult<Self> {
-        const PREFIX: &str = "ed25519-priv-";
-        if let Some(hex_part) = s.strip_prefix(PREFIX) {
-            Self::from_hex(hex_part)
+        if let Some(hex_part) = s.strip_prefix(AIP80_PRIVATE_KEY_PREFIX) {
+            Self::from_unprefixed_hex(hex_part)
         } else {
             Err(AptosError::InvalidPrivateKey(format!(
-                "invalid AIP-80 format: expected prefix '{PREFIX}'"
+                "invalid AIP-80 format: expected prefix '{AIP80_PRIVATE_KEY_PREFIX}'"
             )))
         }
     }
@@ -267,12 +280,17 @@ impl Ed25519PublicKey {
 
     /// Verifies a signature against a message.
     ///
+    /// Keys and signatures containing a point of small order are rejected. With
+    /// such a key, one signature is valid for many or all messages, so accepting it
+    /// would say nothing about who signed what. Keys and signatures generated as
+    /// described in RFC 8032 never contain one.
+    ///
     /// # Errors
     ///
     /// Returns [`AptosError::SignatureVerificationFailed`] if the signature is invalid or does not match the message.
     pub fn verify(&self, message: &[u8], signature: &Ed25519Signature) -> AptosResult<()> {
         self.inner
-            .verify(message, &signature.inner)
+            .verify_strict(message, &signature.inner)
             .map_err(|_| AptosError::SignatureVerificationFailed)
     }
 
@@ -461,6 +479,37 @@ impl<'de> Deserialize<'de> for Ed25519Signature {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_verify_rejects_small_order_key() {
+        // The identity point as public key and as R, with s = 0, satisfies the
+        // verification equation for every message.
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let mut signature = [0u8; 64];
+        signature[0] = 1;
+        let key = Ed25519PublicKey::from_bytes(&identity).unwrap();
+        let signature = Ed25519Signature::from_bytes(&signature).unwrap();
+        assert!(key.verify(b"any message", &signature).is_err());
+    }
+
+    #[test]
+    fn test_from_hex_accepts_aip80_of_the_same_key_type() {
+        let hex = format!("0x{}", "01".repeat(32));
+        let key = Ed25519PrivateKey::from_hex(&hex).unwrap();
+        let aip80 = key.to_aip80();
+        assert_eq!(
+            Ed25519PrivateKey::from_hex(&aip80).unwrap().to_bytes(),
+            key.to_bytes()
+        );
+
+        let other = format!("secp256k1-priv-{hex}");
+        assert!(Ed25519PrivateKey::from_hex(&other).is_err());
+        // The prefix may appear only once.
+        let twice = format!("ed25519-priv-{aip80}");
+        assert!(Ed25519PrivateKey::from_hex(&twice).is_err());
+        assert!(Ed25519PrivateKey::from_aip80(&twice).is_err());
+    }
 
     #[test]
     fn test_generate_and_sign() {

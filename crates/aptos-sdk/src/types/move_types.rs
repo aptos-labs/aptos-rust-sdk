@@ -277,26 +277,42 @@ pub enum TypeTag {
     U32,
     /// 256-bit unsigned integer (variant 10, added later)
     U256,
-    // Signed integer types (BCS indices 11-16).
-    //
-    // NOTE: Move has no signed integer types today. No current Aptos network
-    // (mainnet, testnet, devnet, or localnet) supports these, and no node can
-    // deserialize BCS variant indices 11-16, so they will never appear in a
-    // real transaction or resource. They are kept only so the variant indices
-    // of the unsigned/reference types above stay stable; removing them would
-    // be a breaking change. Do not rely on them.
-    /// 8-bit signed integer (variant 11; not supported by any Aptos network)
+    /// Function type (variant 11). Not supported by this SDK; see [`FunctionTag`].
+    Function(FunctionTag),
+    /// 8-bit signed integer (variant 12)
     I8,
-    /// 16-bit signed integer (variant 12)
+    /// 16-bit signed integer (variant 13)
     I16,
-    /// 32-bit signed integer (variant 13)
+    /// 32-bit signed integer (variant 14)
     I32,
-    /// 64-bit signed integer (variant 14)
+    /// 64-bit signed integer (variant 15)
     I64,
-    /// 128-bit signed integer (variant 15)
+    /// 128-bit signed integer (variant 16)
     I128,
-    /// 256-bit signed integer (variant 16)
+    /// 256-bit signed integer (variant 17)
     I256,
+}
+
+/// Placeholder for the contents of a Move function type.
+///
+/// This SDK does not support function types as type arguments. The type has no
+/// values, so [`TypeTag::Function`] can never be constructed; it exists so that the
+/// variants after it have the right BCS index. Deserializing one is an error.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FunctionTag {}
+
+impl Serialize for FunctionTag {
+    fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {}
+    }
+}
+
+impl<'de> Deserialize<'de> for FunctionTag {
+    fn deserialize<D: serde::Deserializer<'de>>(_deserializer: D) -> Result<Self, D::Error> {
+        Err(serde::de::Error::custom(
+            "function type tags are not supported",
+        ))
+    }
 }
 
 impl TypeTag {
@@ -318,7 +334,8 @@ impl TypeTag {
     /// Parses a type tag from a string.
     ///
     /// Supports:
-    /// - Primitive types: bool, u8, u16, u32, u64, u128, u256, address, signer
+    /// - Primitive types: bool, u8, u16, u32, u64, u128, u256, i8, i16, i32, i64,
+    ///   i128, i256, address, signer
     /// - Struct types: `address::module::StructName`
     /// - Vector types: vector<`element_type`>
     /// - Generic struct types: `address::module::StructName`<`TypeArg1`, `TypeArg2`>
@@ -393,6 +410,12 @@ impl TypeTag {
             let inner = s[7..s.len() - 1].trim();
             let inner_tag = Self::parse_type_tag_with_depth(inner, depth + 1)?;
             return Ok(TypeTag::Vector(Box::new(inner_tag)));
+        }
+
+        if s.starts_with('|') {
+            return Err(AptosError::InvalidTypeTag(format!(
+                "function types are not supported: {s}"
+            )));
         }
 
         // Parse as struct type (address::module::name or with generics)
@@ -505,6 +528,7 @@ impl fmt::Display for TypeTag {
             TypeTag::Signer => write!(f, "signer"),
             TypeTag::Vector(inner) => write!(f, "vector<{inner}>"),
             TypeTag::Struct(tag) => write!(f, "{tag}"),
+            TypeTag::Function(tag) => match *tag {},
         }
     }
 }
@@ -655,9 +679,27 @@ impl MoveValue {
     }
 
     /// Tries to extract an address value.
+    ///
+    /// This only matches [`MoveValue::Address`], which values parsed from JSON never
+    /// are: in JSON an address is a string like any other. Use
+    /// [`to_address`](Self::to_address) for those.
     pub fn as_address(&self) -> Option<&AccountAddress> {
         match self {
             MoveValue::Address(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// Returns the value as an address, parsing it if it is a string.
+    ///
+    /// The string has to start with `0x`. Note that a short `vector<u8>` looks the
+    /// same in JSON, so only use this for values known to be addresses.
+    pub fn to_address(&self) -> Option<AccountAddress> {
+        match self {
+            MoveValue::Address(a) => Some(*a),
+            MoveValue::String(s) | MoveValue::Number(s) if s.starts_with("0x") => {
+                AccountAddress::from_hex(s).ok()
+            }
             _ => None,
         }
     }
@@ -853,6 +895,79 @@ mod tests {
         let val = MoveValue::Address(AccountAddress::ONE);
         assert_eq!(val.as_address(), Some(&AccountAddress::ONE));
         assert!(MoveValue::Bool(true).as_address().is_none());
+    }
+
+    #[test]
+    fn test_move_value_to_address_from_json() {
+        let parse = |json: &str| serde_json::from_str::<MoveValue>(json).unwrap();
+        assert_eq!(parse("\"0x1\"").to_address(), Some(AccountAddress::ONE));
+        assert_eq!(
+            MoveValue::Address(AccountAddress::ONE).to_address(),
+            Some(AccountAddress::ONE)
+        );
+        // Numbers and other strings are not addresses, even if they are valid hex.
+        assert_eq!(parse("\"10\"").to_address(), None);
+        assert_eq!(parse("\"0xzz\"").to_address(), None);
+        assert_eq!(parse("true").to_address(), None);
+    }
+
+    /// Pins the variant index of every type tag. Mainnet reads 11 as a function
+    /// type and 12 to 17 as the signed integers.
+    #[test]
+    fn test_type_tag_bcs_variant_indexes() {
+        let struct_bytes = aptos_bcs::to_bytes(&TypeTag::aptos_coin()).unwrap();
+        assert_eq!(struct_bytes[0], 7);
+        assert_eq!(
+            aptos_bcs::to_bytes(&TypeTag::vector(TypeTag::U8)).unwrap(),
+            [6, 1]
+        );
+        for (index, tag) in [
+            (0, TypeTag::Bool),
+            (1, TypeTag::U8),
+            (2, TypeTag::U64),
+            (3, TypeTag::U128),
+            (4, TypeTag::Address),
+            (5, TypeTag::Signer),
+            (8, TypeTag::U16),
+            (9, TypeTag::U32),
+            (10, TypeTag::U256),
+            (12, TypeTag::I8),
+            (13, TypeTag::I16),
+            (14, TypeTag::I32),
+            (15, TypeTag::I64),
+            (16, TypeTag::I128),
+            (17, TypeTag::I256),
+        ] {
+            assert_eq!(aptos_bcs::to_bytes(&tag).unwrap(), [index], "{tag}");
+            assert_eq!(aptos_bcs::from_bytes::<TypeTag>(&[index]).unwrap(), tag);
+            assert_eq!(TypeTag::from_str_strict(&tag.to_string()).unwrap(), tag);
+        }
+    }
+
+    #[test]
+    fn test_function_type_tags_are_a_clear_error() {
+        let err = aptos_bcs::from_bytes::<TypeTag>(&[11, 0, 0, 0]).unwrap_err();
+        assert!(err.to_string().contains("not supported"), "{err}");
+        let err = TypeTag::from_str_strict("|u64|bool").unwrap_err();
+        assert!(err.to_string().contains("not supported"), "{err}");
+    }
+
+    #[test]
+    fn test_type_tag_rejects_unbalanced_and_trailing_input() {
+        for s in [
+            "vector<u8",
+            "vector<u8>>",
+            "vector<u8>x",
+            "0x1::a::b<u8>>",
+            "0x1::a::b<u8>::c<u8>",
+            "0x1::a::b<u8>,0x1::a::c<u8>",
+            "0x1::a::b-c",
+            "0x1::a::B::C",
+            "u8 u8",
+            "u8>",
+        ] {
+            assert!(TypeTag::from_str_strict(s).is_err(), "{s}");
+        }
     }
 
     #[test]

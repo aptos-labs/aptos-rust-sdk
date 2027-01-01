@@ -61,7 +61,8 @@ impl MlDsa44Account {
         Ok(Self::from_private_key(private_key))
     }
 
-    /// Creates an account from a private key hex string.
+    /// Creates an account from a private key hex string, with or without a `0x`
+    /// prefix. Keys in AIP-80 format are also accepted.
     ///
     /// # Errors
     ///

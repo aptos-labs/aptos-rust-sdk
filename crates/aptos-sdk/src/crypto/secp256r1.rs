@@ -28,6 +28,8 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use zeroize::Zeroize;
 
+/// Prefix of a private key in AIP-80 format.
+const AIP80_PRIVATE_KEY_PREFIX: &str = "secp256r1-priv-";
 /// Secp256r1 private key length in bytes.
 pub const SECP256R1_PRIVATE_KEY_LENGTH: usize = 32;
 /// Secp256r1 public key length in bytes (compressed).
@@ -73,14 +75,26 @@ impl Secp256r1PrivateKey {
         Ok(Self { inner: signing_key })
     }
 
-    /// Creates a private key from a hex string.
+    /// Creates a private key from a hex string, with or without a `0x` prefix.
+    ///
+    /// Also accepts the AIP-80 format (`secp256r1-priv-0x...`). A key with the AIP-80
+    /// prefix of another key type is rejected.
     ///
     /// # Errors
     ///
     /// Returns [`AptosError::Hex`] if the hex string is invalid.
     /// Returns [`AptosError::InvalidPrivateKey`] if the decoded bytes are not exactly 32 bytes or do not represent a valid Secp256r1 private key.
     pub fn from_hex(hex_str: &str) -> AptosResult<Self> {
-        let bytes = const_hex::decode(hex_str)?;
+        Self::from_unprefixed_hex(
+            hex_str
+                .strip_prefix(AIP80_PRIVATE_KEY_PREFIX)
+                .unwrap_or(hex_str),
+        )
+    }
+
+    fn from_unprefixed_hex(hex_str: &str) -> AptosResult<Self> {
+        // The decoded bytes are secret: wipe the intermediate buffer.
+        let bytes = zeroize::Zeroizing::new(const_hex::decode(hex_str)?);
         Self::from_bytes(&bytes)
     }
 
@@ -92,12 +106,11 @@ impl Secp256r1PrivateKey {
     ///
     /// Returns an error if the format is invalid or the key bytes are invalid.
     pub fn from_aip80(s: &str) -> AptosResult<Self> {
-        const PREFIX: &str = "secp256r1-priv-";
-        if let Some(hex_part) = s.strip_prefix(PREFIX) {
-            Self::from_hex(hex_part)
+        if let Some(hex_part) = s.strip_prefix(AIP80_PRIVATE_KEY_PREFIX) {
+            Self::from_unprefixed_hex(hex_part)
         } else {
             Err(AptosError::InvalidPrivateKey(format!(
-                "invalid AIP-80 format: expected prefix '{PREFIX}'"
+                "invalid AIP-80 format: expected prefix '{AIP80_PRIVATE_KEY_PREFIX}'"
             )))
         }
     }
@@ -556,6 +569,24 @@ impl<'de> Deserialize<'de> for Secp256r1Signature {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_from_hex_accepts_aip80_of_the_same_key_type() {
+        let hex = format!("0x{}", "01".repeat(32));
+        let key = Secp256r1PrivateKey::from_hex(&hex).unwrap();
+        let aip80 = key.to_aip80();
+        assert_eq!(
+            Secp256r1PrivateKey::from_hex(&aip80).unwrap().to_bytes(),
+            key.to_bytes()
+        );
+
+        let other = format!("secp256k1-priv-{hex}");
+        assert!(Secp256r1PrivateKey::from_hex(&other).is_err());
+        // The prefix may appear only once.
+        let twice = format!("secp256r1-priv-{aip80}");
+        assert!(Secp256r1PrivateKey::from_hex(&twice).is_err());
+        assert!(Secp256r1PrivateKey::from_aip80(&twice).is_err());
+    }
 
     #[test]
     fn test_generate_and_sign() {

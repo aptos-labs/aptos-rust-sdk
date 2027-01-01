@@ -126,10 +126,11 @@ impl AccountAddress {
 
         // Zero-pad to full length
         let padded = format!("{hex_string:0>64}");
-        let bytes = const_hex::decode(&padded)?;
-
+        // SECURITY: decode into the fixed-size array rather than copying from a
+        // `Vec`. `const_hex` strips a `0x` of its own, so an input with a second
+        // prefix decodes to fewer bytes than its length suggests.
         let mut address = [0u8; ADDRESS_LENGTH];
-        address.copy_from_slice(&bytes);
+        const_hex::decode_to_slice(&padded, &mut address)?;
         Ok(Self(address))
     }
 
@@ -309,6 +310,20 @@ impl AsRef<[u8]> for AccountAddress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_from_hex_rejects_second_prefix() {
+        for prefix in ["0x0x", "0X0x", "0x0X"] {
+            for digits in [1, 61, 62] {
+                let s = format!("{prefix}{}", "1".repeat(digits));
+                assert!(AccountAddress::from_hex(&s).is_err(), "{s}");
+                let json = format!("\"{s}\"");
+                assert!(serde_json::from_str::<AccountAddress>(&json).is_err());
+            }
+        }
+        // Without a leading prefix of its own.
+        assert!(AccountAddress::from_hex(format!("0x{}", "1".repeat(63))).is_ok());
+    }
 
     #[test]
     fn test_from_hex() {

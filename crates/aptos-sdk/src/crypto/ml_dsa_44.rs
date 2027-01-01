@@ -115,13 +115,23 @@ impl MlDsa44PrivateKey {
         Ok(Self::from_seed(&seed))
     }
 
-    /// Creates a private key from a hex string.
+    /// Creates a private key from a hex string, with or without a `0x` prefix.
+    ///
+    /// Also accepts the AIP-80 format (see [`from_aip80`](Self::from_aip80)). A key
+    /// with the AIP-80 prefix of another key type is rejected.
     ///
     /// # Errors
     ///
     /// Returns [`AptosError::Hex`] on invalid hex, or
     /// [`AptosError::InvalidPrivateKey`] if not exactly 32 bytes.
     pub fn from_hex(hex_str: &str) -> AptosResult<Self> {
+        if hex_str.starts_with("ml-dsa-44-priv-") {
+            return Self::from_aip80(hex_str);
+        }
+        Self::from_unprefixed_hex(hex_str)
+    }
+
+    fn from_unprefixed_hex(hex_str: &str) -> AptosResult<Self> {
         // The decoded seed bytes are secret: wipe the intermediate buffer.
         let bytes = Zeroizing::new(const_hex::decode(hex_str)?);
         Self::from_bytes(&bytes)
@@ -143,7 +153,7 @@ impl MlDsa44PrivateKey {
                     "invalid AIP-80 format: duplicate hex prefix after '{PREFIX}'"
                 )));
             }
-            Self::from_hex(hex_body)
+            Self::from_unprefixed_hex(hex_body)
         } else {
             Err(AptosError::InvalidPrivateKey(format!(
                 "invalid AIP-80 format: expected prefix '{PREFIX}'"
@@ -664,6 +674,22 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::{MESSAGE, fixture};
     use super::*;
+
+    #[test]
+    fn test_from_hex_accepts_aip80_of_the_same_key_type() {
+        let hex = format!("0x{}", "01".repeat(32));
+        let key = MlDsa44PrivateKey::from_hex(&hex).unwrap();
+        let aip80 = key.to_aip80();
+        assert_eq!(
+            MlDsa44PrivateKey::from_hex(&aip80).unwrap().to_bytes(),
+            key.to_bytes()
+        );
+
+        assert!(MlDsa44PrivateKey::from_hex(&format!("ed25519-priv-{hex}")).is_err());
+        // The prefix may appear only once.
+        let twice = format!("ml-dsa-44-priv-{aip80}");
+        assert!(MlDsa44PrivateKey::from_hex(&twice).is_err());
+    }
 
     #[test]
     fn test_generate_and_sign() {
