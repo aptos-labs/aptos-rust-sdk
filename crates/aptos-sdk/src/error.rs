@@ -93,13 +93,35 @@ pub enum AptosError {
         vm_status: String,
     },
 
-    /// Transaction timed out waiting for confirmation
-    #[error("Transaction timed out after {timeout_secs} seconds")]
+    /// The node may or may not have accepted a submitted transaction.
+    ///
+    /// Returned when an attempt to submit ended without a clear answer (a
+    /// transport error, a timeout, or a 5xx response) and the transaction could
+    /// not be found by hash afterwards. It can still be committed until it
+    /// expires, so look up `hash` before building a replacement transaction.
+    #[error("Submission outcome unknown for transaction {hash}: {source}")]
+    SubmissionUnknown {
+        /// The locally computed hash of the submitted transaction
+        hash: String,
+        /// The last error returned while submitting
+        source: Box<AptosError>,
+    },
+
+    /// Transaction timed out waiting for confirmation.
+    ///
+    /// This does not mean that the transaction failed: it can still be
+    /// committed until it expires.
+    #[error(
+        "Transaction {hash} not committed after {timeout_secs} seconds (it may still be committed){}",
+        .last_error.as_ref().map(|e| format!("; last error: {e}")).unwrap_or_default()
+    )]
     TransactionTimeout {
         /// The hash of the transaction that timed out
         hash: String,
         /// How long we waited before timing out
         timeout_secs: u64,
+        /// The last error seen while polling, if the last poll failed
+        last_error: Option<Box<AptosError>>,
     },
 
     /// API returned an error response
@@ -366,6 +388,7 @@ impl AptosError {
             Self::SimulationFailed(_) => "Transaction simulation failed",
             Self::SubmissionFailed(_) => "Transaction submission failed",
             Self::ExecutionFailed { .. } => "Transaction execution failed",
+            Self::SubmissionUnknown { .. } => "Transaction submission outcome unknown",
             Self::TransactionTimeout { .. } => "Transaction timed out",
             Self::NotFound(_)
             | Self::Api {
@@ -423,6 +446,7 @@ mod tests {
         let err = AptosError::TransactionTimeout {
             hash: "0x123".to_string(),
             timeout_secs: 30,
+            last_error: None,
         };
         assert!(err.is_timeout());
         assert!(!AptosError::InvalidAddress("test".to_string()).is_timeout());
@@ -712,7 +736,8 @@ mod tests {
         assert_eq!(
             AptosError::TransactionTimeout {
                 hash: "0x1".to_string(),
-                timeout_secs: 30
+                timeout_secs: 30,
+                last_error: None,
             }
             .user_message(),
             "Transaction timed out"

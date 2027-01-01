@@ -949,6 +949,8 @@ impl Aptos {
     /// # Type Parameter
     ///
     /// * `T` - The expected return type. Must implement `serde::de::DeserializeOwned`.
+    ///   Use the type itself for a function with one return value, a tuple such as
+    ///   `(u64, bool)` for one with several, and `()` for one with none.
     ///
     /// # Arguments
     ///
@@ -986,8 +988,7 @@ impl Aptos {
         args: Vec<Vec<u8>>,
     ) -> AptosResult<T> {
         let response = self.fullnode.view_bcs(function, type_args, args).await?;
-        let bytes = response.into_inner();
-        aptos_bcs::from_bytes(&bytes).map_err(|e| AptosError::Bcs(e.to_string()))
+        crate::api::decode_view_bcs(&response.into_inner())
     }
 
     /// Calls a view function with BCS inputs and returns raw BCS bytes.
@@ -995,9 +996,14 @@ impl Aptos {
     /// Use this when you need to manually deserialize the response or when
     /// the return type is complex or dynamic.
     ///
+    /// The bytes are the response exactly as the node sent it: the number of return
+    /// values as a ULEB128 integer, followed by the BCS encoding of each value. Skip
+    /// the count yourself or use [`decode_view_bcs`](crate::api::decode_view_bcs).
+    ///
     /// # Errors
     ///
-    /// Returns an error if the HTTP request fails or the API returns an error status code.
+    /// Returns an error if a type argument is malformed, the HTTP request fails, or the
+    /// API returns an error status code.
     pub async fn view_bcs_raw(
         &self,
         function: &str,
@@ -3247,8 +3253,9 @@ mod tests {
     #[tokio::test]
     async fn test_view_bcs_typed() {
         let server = MockServer::start().await;
-        // view_bcs returns raw BCS bytes; encode a u64 the way the node would.
-        let body = aptos_bcs::to_bytes(&1_000_000u64).unwrap();
+        // The node prefixes the return values with their count.
+        let mut body = vec![1];
+        body.extend(aptos_bcs::to_bytes(&1_000_000u64).unwrap());
         Mock::given(method("POST"))
             .and(path("/v1/view"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(body))

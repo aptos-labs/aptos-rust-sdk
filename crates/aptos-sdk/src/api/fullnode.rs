@@ -12,21 +12,29 @@ use crate::types::{AccountAddress, HashValue};
 use reqwest::Client;
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use url::Url;
 
 const BCS_CONTENT_TYPE: &str = "application/x.aptos.signed_transaction+bcs";
+/// `Content-Type` of a request whose body is a BCS-serialized `ViewRequest`.
+const BCS_VIEW_REQUEST_CONTENT_TYPE: &str = "application/x.aptos.view_function+bcs";
+/// `Accept` value asking the node to BCS-encode the response.
 const BCS_VIEW_CONTENT_TYPE: &str = "application/x-bcs";
 const JSON_CONTENT_TYPE: &str = "application/json";
 /// Default timeout for waiting for a transaction to be committed.
 const DEFAULT_TRANSACTION_WAIT_TIMEOUT_SECS: u64 = 30;
-/// Maximum size for error response bodies (8 KB).
-///
-/// # Security
-///
-/// This prevents memory exhaustion from malicious servers sending extremely
-/// large error response bodies.
-const MAX_ERROR_BODY_SIZE: usize = 8 * 1024;
+/// First delay between polls while waiting for a transaction; doubles each time.
+const INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// Longest delay between polls while waiting for a transaction.
+const MAX_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// How long the last poll, sent when the wait deadline is reached, may take.
+const FINAL_POLL_TIMEOUT: Duration = Duration::from_secs(1);
+/// How many times a transaction is looked up by hash after its submission
+/// ended without a clear answer.
+const SUBMISSION_LOOKUP_ATTEMPTS: u32 = 4;
+/// Delay between those lookups.
+const SUBMISSION_LOOKUP_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Client for the Aptos fullnode REST API.
 ///
@@ -88,32 +96,11 @@ impl FullnodeClient {
     ///
     /// Returns an error if the HTTP client fails to build (e.g., invalid TLS configuration).
     pub fn new(config: AptosConfig) -> AptosResult<Self> {
-        #[cfg(not(target_arch = "wasm32"))]
-        crate::rustls_provider::install_default();
-
-        // SECURITY: TLS certificate validation is enabled by default via reqwest.
-        // The client will reject connections to servers with invalid certificates.
-        // All production Aptos endpoints use HTTPS with valid certificates.
-        #[cfg(not(target_arch = "wasm32"))]
-        let builder = {
-            let pool = config.pool_config();
-            let mut builder = Client::builder()
-                .timeout(config.timeout)
-                .pool_max_idle_per_host(pool.max_idle_per_host.unwrap_or(usize::MAX))
-                .pool_idle_timeout(pool.idle_timeout)
-                .tcp_nodelay(pool.tcp_nodelay);
-
-            if let Some(keepalive) = pool.tcp_keepalive {
-                builder = builder.tcp_keepalive(keepalive);
-            }
-            builder
-        };
-
-        // WASM `reqwest` only supports a subset of `ClientBuilder` options.
-        #[cfg(target_arch = "wasm32")]
-        let builder = Client::builder();
-
-        let client = builder.build().map_err(AptosError::Http)?;
+        let client = crate::config::build_http_client(
+            config.timeout,
+            config.pool_config(),
+            config.api_key.as_deref(),
+        )?;
 
         let retry_config = Arc::new(config.retry_config().clone());
 
@@ -137,10 +124,8 @@ impl FullnodeClient {
     /// Calls a view function whose arguments are supplied as **BCS-encoded
     /// bytes**, returning the JSON-decoded result values.
     ///
-    /// This differs from [`view`](Self::view) (which takes JSON arguments) and
-    /// from [`view_bcs`](Self::view_bcs) (which hex-encodes BCS bytes into the
-    /// JSON body, and therefore only round-trips correctly for argument types
-    /// whose hex happens to coincide with their JSON form, e.g. addresses).
+    /// This differs from [`view`](Self::view), which takes JSON arguments, and
+    /// from [`view_bcs`](Self::view_bcs), which also returns the results as BCS.
     ///
     /// Here the entire request is serialized as an on-wire `ViewRequest`
     /// (identical BCS layout to [`crate::transaction::EntryFunction`]) and
@@ -169,11 +154,29 @@ impl FullnodeClient {
         type_args: Vec<crate::types::TypeTag>,
         args: Vec<Vec<u8>>,
     ) -> AptosResult<AptosResponse<Vec<serde_json::Value>>> {
-        // `Content-Type` for a request whose body is a BCS-serialized
-        // `ViewRequest` (as opposed to `application/x-bcs`, which is an `Accept`
-        // value asking the node to BCS-encode the *response*).
-        const BCS_VIEW_REQUEST_CONTENT_TYPE: &str = "application/x.aptos.view_function+bcs";
+        self.post_bcs_view(
+            function,
+            type_args,
+            args,
+            JSON_CONTENT_TYPE,
+            |response, max| Self::handle_response_static(response, max),
+        )
+        .await
+    }
 
+    /// Posts a BCS-encoded `ViewRequest`, asking for the response as `accept` and
+    /// decoding it with `handle`.
+    async fn post_bcs_view<T, Fut>(
+        &self,
+        function: &str,
+        type_args: Vec<crate::types::TypeTag>,
+        args: Vec<Vec<u8>>,
+        accept: &'static str,
+        handle: impl Fn(reqwest::Response, usize) -> Fut,
+    ) -> AptosResult<AptosResponse<T>>
+    where
+        Fut: Future<Output = AptosResult<AptosResponse<T>>>,
+    {
         // A `ViewRequest`/`ViewFunction` is BCS-identical to an `EntryFunction`:
         // `module: ModuleId, function: Identifier, ty_args: Vec<TypeTag>,
         // args: Vec<Vec<u8>>`. Reusing `EntryFunction` keeps the wire format in
@@ -182,28 +185,19 @@ impl FullnodeClient {
             crate::transaction::EntryFunction::from_function_id(function, type_args, args)?;
         let body = aptos_bcs::to_bytes(&view_fn).map_err(AptosError::bcs)?;
         let url = self.build_url("view");
-
-        let client = self.client.clone();
-        let retry_config = self.retry_config.clone();
         let max_response_size = self.config.pool_config().max_response_size;
 
-        let executor = RetryExecutor::from_shared(retry_config);
+        let handle = &handle;
+        let executor = RetryExecutor::from_shared(self.retry_config.clone());
         executor
             .execute(|| {
-                let client = client.clone();
-                let url = url.clone();
-                let body = body.clone();
-                async move {
-                    let response = client
-                        .post(url)
-                        .header(CONTENT_TYPE, BCS_VIEW_REQUEST_CONTENT_TYPE)
-                        .header(ACCEPT, JSON_CONTENT_TYPE)
-                        .body(body)
-                        .send()
-                        .await?;
-
-                    Self::handle_response_static(response, max_response_size).await
-                }
+                let request = self
+                    .client
+                    .post(url.clone())
+                    .header(CONTENT_TYPE, BCS_VIEW_REQUEST_CONTENT_TYPE)
+                    .header(ACCEPT, accept)
+                    .body(body.clone());
+                async move { handle(request.send().await?, max_response_size).await }
             })
             .await
     }
@@ -413,42 +407,97 @@ impl FullnodeClient {
 
     /// Submits a signed transaction.
     ///
-    /// Note: Transaction submission is automatically retried for transient errors.
-    /// Duplicate transaction submissions (same hash) are safe and idempotent.
+    /// Transient errors are retried with the same signed bytes, which is safe:
+    /// a transaction can only be committed once. If an attempt ends without a
+    /// clear answer (a transport error, a timeout, or a 5xx response) and no
+    /// later attempt is accepted, the transaction is looked up by its locally
+    /// computed hash. If the node knows it, pending or committed, it counts as
+    /// submitted and is returned as such.
     ///
     /// # Errors
     ///
-    /// Returns an error if the transaction cannot be serialized to BCS, the HTTP request fails,
-    /// the API returns an error status code, or the response cannot be parsed as JSON.
+    /// Returns [`AptosError::SubmissionUnknown`], which carries the hash, if it is
+    /// not known whether the node accepted the transaction. Check that hash before
+    /// building a replacement transaction.
+    ///
+    /// Otherwise returns an error if the transaction cannot be serialized to BCS or
+    /// the node definitely rejected it.
     pub async fn submit_transaction(
         &self,
         signed_txn: &SignedTransaction,
     ) -> AptosResult<AptosResponse<PendingTransaction>> {
         let url = self.build_url("transactions");
         let bcs_bytes = signed_txn.to_bcs()?;
-        let client = self.client.clone();
-        let retry_config = self.retry_config.clone();
         let max_response_size = self.config.pool_config().max_response_size;
+        // Set once any attempt may have reached the node without us learning
+        // the result. From then on even a definite rejection is suspect: a
+        // retry of a transaction that was already committed is answered with
+        // SEQUENCE_NUMBER_TOO_OLD.
+        let outcome_unknown = AtomicBool::new(false);
 
-        let executor = RetryExecutor::from_shared(retry_config);
-        executor
+        let executor = RetryExecutor::from_shared(self.retry_config.clone());
+        let result = executor
             .execute(|| {
-                let client = client.clone();
-                let url = url.clone();
-                let bcs_bytes = bcs_bytes.clone();
+                let request = self
+                    .client
+                    .post(url.clone())
+                    .header(CONTENT_TYPE, BCS_CONTENT_TYPE)
+                    .header(ACCEPT, JSON_CONTENT_TYPE)
+                    .body(bcs_bytes.clone());
+                let outcome_unknown = &outcome_unknown;
                 async move {
-                    let response = client
-                        .post(url)
-                        .header(CONTENT_TYPE, BCS_CONTENT_TYPE)
-                        .header(ACCEPT, JSON_CONTENT_TYPE)
-                        .body(bcs_bytes)
-                        .send()
-                        .await?;
-
-                    Self::handle_response_static(response, max_response_size).await
+                    let result = match request.send().await {
+                        Ok(response) => {
+                            Self::handle_response_static(response, max_response_size).await
+                        }
+                        Err(e) => Err(AptosError::Http(e)),
+                    };
+                    if let Err(e) = &result
+                        && is_ambiguous_submission_error(e)
+                    {
+                        outcome_unknown.store(true, Ordering::Relaxed);
+                    }
+                    result
                 }
             })
-            .await
+            .await;
+
+        match result {
+            Err(error) if outcome_unknown.into_inner() => {
+                self.resolve_unknown_submission(signed_txn, error).await
+            }
+            result => result,
+        }
+    }
+
+    /// Decides what to report for a submission that may or may not have reached
+    /// the node, by looking the transaction up by its locally computed hash.
+    async fn resolve_unknown_submission(
+        &self,
+        signed_txn: &SignedTransaction,
+        error: AptosError,
+    ) -> AptosResult<AptosResponse<PendingTransaction>> {
+        let hash = signed_txn.hash()?;
+        for attempt in 0..SUBMISSION_LOOKUP_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(SUBMISSION_LOOKUP_INTERVAL).await;
+            }
+            if let Ok(found) = self.fetch_transaction_by_hash_once(&hash).await {
+                let raw_txn = &signed_txn.raw_txn;
+                return Ok(found.map(|_| PendingTransaction {
+                    hash,
+                    sender: raw_txn.sender.to_string(),
+                    sequence_number: raw_txn.sequence_number.to_string(),
+                    max_gas_amount: raw_txn.max_gas_amount.to_string(),
+                    gas_unit_price: raw_txn.gas_unit_price.to_string(),
+                    expiration_timestamp_secs: raw_txn.expiration_timestamp_secs.to_string(),
+                }));
+            }
+        }
+        Err(AptosError::SubmissionUnknown {
+            hash: hash.to_string(),
+            source: Box::new(error),
+        })
     }
 
     /// Submits a transaction and waits for it to be committed.
@@ -555,67 +604,117 @@ impl FullnodeClient {
 
     /// Waits for a transaction to be committed.
     ///
-    /// Uses exponential backoff for polling, starting at 200ms and doubling up to 2s.
+    /// Polls with exponential backoff, starting at 200ms and doubling up to 2s.
+    /// "Not found", rate limiting (429), 408, 5xx, and transport errors are
+    /// treated as transient, and polling continues until `timeout` (30 seconds by
+    /// default). The timeout also bounds every request and every delay; once it
+    /// is reached the transaction is polled one last time, for at most a second.
     ///
     /// # Errors
     ///
-    /// Returns an error if the transaction times out waiting for commitment, the transaction
-    /// execution fails (`vm_status` indicates failure), or HTTP/API errors occur while polling.
+    /// Returns [`AptosError::TransactionTimeout`] if the transaction was not seen as
+    /// committed in time. **It may still be committed afterwards**: transactions
+    /// built by this SDK expire after 10 minutes by default, which is longer than
+    /// the default wait.
+    ///
+    /// Returns [`AptosError::ExecutionFailed`] if the transaction was committed but
+    /// failed, or an API error if the node answers with any other 4xx status.
     pub async fn wait_for_transaction(
         &self,
         hash: &HashValue,
         timeout: Option<Duration>,
     ) -> AptosResult<AptosResponse<serde_json::Value>> {
-        let timeout = timeout.unwrap_or(Duration::from_secs(DEFAULT_TRANSACTION_WAIT_TIMEOUT_SECS));
-        let start = std::time::Instant::now();
+        let response = self.wait_for_commit(hash, timeout).await?;
+        let success = response
+            .data
+            .get("success")
+            .and_then(serde_json::Value::as_bool);
+        if success == Some(false) {
+            let vm_status = response
+                .data
+                .get("vm_status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            return Err(AptosError::ExecutionFailed { vm_status });
+        }
+        Ok(response)
+    }
 
-        // Exponential backoff: start at 200ms, double each time, max 2s
-        let initial_interval = Duration::from_millis(200);
-        let max_interval = Duration::from_secs(2);
-        let mut current_interval = initial_interval;
+    /// Waits for a transaction to be committed and returns it whether or not its
+    /// execution succeeded. See [`wait_for_transaction`](Self::wait_for_transaction).
+    pub(crate) async fn wait_for_commit(
+        &self,
+        hash: &HashValue,
+        timeout: Option<Duration>,
+    ) -> AptosResult<AptosResponse<serde_json::Value>> {
+        let timeout = timeout.unwrap_or(Duration::from_secs(DEFAULT_TRANSACTION_WAIT_TIMEOUT_SECS));
+        let start = tokio::time::Instant::now();
+        let mut interval = INITIAL_POLL_INTERVAL;
+        let mut last_error;
 
         loop {
-            match self.get_transaction_by_hash(hash).await {
-                Ok(response) => {
-                    // Check if transaction is committed (has version)
-                    if response.data.get("version").is_some() {
-                        // Check success
-                        let success = response
-                            .data
-                            .get("success")
-                            .and_then(serde_json::Value::as_bool);
-                        if success == Some(false) {
-                            let vm_status = response
-                                .data
-                                .get("vm_status")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("unknown")
-                                .to_string();
-                            return Err(AptosError::ExecutionFailed { vm_status });
-                        }
-                        return Ok(response);
+            let remaining = timeout.saturating_sub(start.elapsed());
+            let is_last_poll = remaining.is_zero();
+            let request_timeout = if is_last_poll {
+                FINAL_POLL_TIMEOUT
+            } else {
+                remaining
+            };
+
+            let mut retry_after = None;
+            match tokio::time::timeout(request_timeout, self.fetch_transaction_by_hash_once(hash))
+                .await
+            {
+                // Committed transactions have a version, pending ones do not.
+                Ok(Ok(response)) if response.data.get("version").is_some() => {
+                    return Ok(response);
+                }
+                Ok(Ok(_)) => last_error = None,
+                Ok(Err(error)) if is_transient_poll_error(&error) => {
+                    if let AptosError::RateLimited { retry_after_secs } = &error {
+                        retry_after = retry_after_secs.map(Duration::from_secs);
                     }
+                    last_error = Some(Box::new(error));
                 }
-                Err(AptosError::Api {
-                    status_code: 404, ..
-                }) => {
-                    // Transaction not found yet, continue waiting
+                Ok(Err(error)) => return Err(error),
+                Err(_) => {
+                    last_error = Some(Box::new(AptosError::Other(anyhow::anyhow!(
+                        "the last request did not finish before the deadline"
+                    ))));
                 }
-                Err(e) => return Err(e),
             }
 
-            if start.elapsed() >= timeout {
+            if is_last_poll {
                 return Err(AptosError::TransactionTimeout {
                     hash: hash.to_string(),
                     timeout_secs: timeout.as_secs(),
+                    last_error,
                 });
             }
 
-            tokio::time::sleep(current_interval).await;
-
-            // Exponential backoff with cap
-            current_interval = std::cmp::min(current_interval * 2, max_interval);
+            // Respect Retry-After, but never sleep past the deadline.
+            let delay = interval.max(retry_after.unwrap_or_default());
+            let remaining = timeout.saturating_sub(start.elapsed());
+            tokio::time::sleep(delay.min(remaining)).await;
+            interval = std::cmp::min(interval * 2, MAX_POLL_INTERVAL);
         }
+    }
+
+    /// Fetches a transaction by hash with a single request and no retries, for
+    /// callers that run their own polling loop.
+    async fn fetch_transaction_by_hash_once(
+        &self,
+        hash: &HashValue,
+    ) -> AptosResult<AptosResponse<serde_json::Value>> {
+        let response = self
+            .client
+            .get(self.build_url(&format!("transactions/by_hash/{hash}")))
+            .header(ACCEPT, JSON_CONTENT_TYPE)
+            .send()
+            .await?;
+        let max_response_size = self.config.pool_config().max_response_size;
+        Self::handle_response_static(response, max_response_size).await
     }
 
     /// Simulates a transaction.
@@ -770,81 +869,46 @@ impl FullnodeClient {
     ///
     /// # Returns
     ///
-    /// Returns the raw BCS-encoded response bytes, which can be deserialized
-    /// into the expected return type using `aptos_bcs::from_bytes`.
+    /// Returns the response body exactly as the node sent it. This is **not** just
+    /// the return value: it is the number of return values as a ULEB128 integer,
+    /// followed by the BCS encoding of each of them. A function returning a single
+    /// `u64` of 7 yields `01 0700000000000000`.
+    ///
+    /// Use [`decode_view_bcs`] to decode it, or
+    /// [`Aptos::view_bcs`](crate::Aptos::view_bcs) to call and decode in one step.
     ///
     /// # Errors
     ///
-    /// Returns an error if the HTTP request fails, the API returns an error status code,
-    /// or the BCS serialization fails.
+    /// Returns an error if the function id or a type argument is malformed, the HTTP
+    /// request fails, or the API returns an error status code.
     pub async fn view_bcs(
         &self,
         function: &str,
         type_args: Vec<String>,
         args: Vec<Vec<u8>>,
     ) -> AptosResult<AptosResponse<Vec<u8>>> {
-        let url = self.build_url("view");
-
-        // Convert BCS args to hex strings for the JSON request body.
-        // The Aptos API accepts hex-encoded BCS bytes in the arguments array.
-        let hex_args: Vec<serde_json::Value> = args
+        let type_args = type_args
             .iter()
-            .map(|bytes| serde_json::json!(const_hex::encode_prefixed(bytes)))
-            .collect();
+            .map(|t| crate::types::TypeTag::from_str_strict(t))
+            .collect::<AptosResult<Vec<_>>>()?;
 
-        let body = serde_json::json!({
-            "function": function,
-            "type_arguments": type_args,
-            "arguments": hex_args,
-        });
-
-        let client = self.client.clone();
-        let retry_config = self.retry_config.clone();
-        let max_response_size = self.config.pool_config().max_response_size;
-
-        let executor = RetryExecutor::from_shared(retry_config);
-        executor
-            .execute(|| {
-                let client = client.clone();
-                let url = url.clone();
-                let body = body.clone();
-                async move {
-                    let response = client
-                        .post(url)
-                        .header(CONTENT_TYPE, JSON_CONTENT_TYPE)
-                        .header(ACCEPT, BCS_VIEW_CONTENT_TYPE)
-                        .json(&body)
-                        .send()
-                        .await?;
-
-                    // Check for errors before reading body
-                    let status = response.status();
-                    if !status.is_success() {
-                        // SECURITY: Bound error body reads to prevent OOM from
-                        // malicious servers sending huge error responses.
-                        let error_bytes =
-                            crate::config::read_response_bounded(response, MAX_ERROR_BODY_SIZE)
-                                .await
-                                .ok();
-                        let error_text = error_bytes
-                            .and_then(|b| String::from_utf8(b).ok())
-                            .unwrap_or_default();
-                        return Err(AptosError::Api {
-                            status_code: status.as_u16(),
-                            message: Self::truncate_error_body(error_text),
-                            error_code: None,
-                            vm_error_code: None,
-                        });
-                    }
-
-                    // SECURITY: Stream body with size limit to prevent OOM
-                    // from malicious responses (including chunked encoding).
-                    let bytes =
-                        crate::config::read_response_bounded(response, max_response_size).await?;
-                    Ok(AptosResponse::new(bytes))
+        self.post_bcs_view(
+            function,
+            type_args,
+            args,
+            BCS_VIEW_CONTENT_TYPE,
+            |response, max_response_size| async move {
+                if !response.status().is_success() {
+                    return Err(Self::error_from_response(response).await);
                 }
-            })
-            .await
+                // SECURITY: Stream body with size limit to prevent OOM
+                // from malicious responses (including chunked encoding).
+                let bytes =
+                    crate::config::read_response_bounded(response, max_response_size).await?;
+                Ok(AptosResponse::new(bytes))
+            },
+        )
+        .await
     }
 
     // === Tables ===
@@ -1076,26 +1140,43 @@ impl FullnodeClient {
             .await
     }
 
-    /// Truncates a string to the maximum error body size.
-    ///
-    /// # Security
-    ///
-    /// Prevents storing extremely large error messages from malicious servers.
-    fn truncate_error_body(body: String) -> String {
-        if body.len() > MAX_ERROR_BODY_SIZE {
-            // Find the last valid UTF-8 char boundary at or before the limit
-            let mut end = MAX_ERROR_BODY_SIZE;
-            while end > 0 && !body.is_char_boundary(end) {
-                end -= 1;
-            }
-            format!(
-                "{}... [truncated, total: {} bytes]",
-                &body[..end],
-                body.len()
-            )
-        } else {
-            body
+    /// Turns a non-success response into an [`AptosError`].
+    async fn error_from_response(response: reqwest::Response) -> AptosError {
+        let status_code = response.status().as_u16();
+        if status_code == 429 {
+            // SECURITY: Return specific RateLimited error with Retry-After info
+            // This allows callers to respect the server's rate limiting
+            return AptosError::RateLimited {
+                retry_after_secs: crate::config::retry_after_secs(&response),
+            };
         }
+        // SECURITY: `read_error_body` bounds how much is read, and the message is
+        // truncated, to prevent OOM from servers sending huge error responses.
+        // The body is parsed before truncating so that a long VM status does not
+        // cost us the error codes.
+        let text = crate::config::read_error_body(response).await;
+        let Ok(body) = serde_json::from_str::<serde_json::Value>(&text) else {
+            let message = if text.trim().is_empty() {
+                "Unknown error".to_string()
+            } else {
+                crate::config::truncate_error_message(text)
+            };
+            return AptosError::api(status_code, message);
+        };
+        let message = body
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown error")
+            .to_string();
+        AptosError::api_with_details(
+            status_code,
+            crate::config::truncate_error_message(message),
+            body.get("error_code")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string),
+            body.get("vm_error_code")
+                .and_then(serde_json::Value::as_u64),
+        )
     }
 
     /// Handles an HTTP response without retry (for internal use).
@@ -1143,13 +1224,6 @@ impl FullnodeClient {
             .and_then(|v| v.to_str().ok())
             .map(ToString::to_string);
 
-        // Extract Retry-After header for rate limiting (before consuming body)
-        let retry_after_secs = response
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse().ok());
-
         if status.is_success() {
             // SECURITY: Stream body with size limit to prevent OOM
             // from malicious responses (including chunked encoding).
@@ -1164,40 +1238,8 @@ impl FullnodeClient {
                 oldest_ledger_version,
                 cursor,
             })
-        } else if status.as_u16() == 429 {
-            // SECURITY: Return specific RateLimited error with Retry-After info
-            // This allows callers to respect the server's rate limiting
-            Err(AptosError::RateLimited { retry_after_secs })
         } else {
-            // SECURITY: Bound error body reads to prevent OOM from malicious
-            // servers sending huge error responses (including chunked encoding).
-            let error_bytes = crate::config::read_response_bounded(response, MAX_ERROR_BODY_SIZE)
-                .await
-                .ok();
-            let error_text = error_bytes
-                .and_then(|b| String::from_utf8(b).ok())
-                .unwrap_or_default();
-            let error_text = Self::truncate_error_body(error_text);
-            let body: serde_json::Value = serde_json::from_str(&error_text).unwrap_or_default();
-            let message = body
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Unknown error")
-                .to_string();
-            let error_code = body
-                .get("error_code")
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string);
-            let vm_error_code = body
-                .get("vm_error_code")
-                .and_then(serde_json::Value::as_u64);
-
-            Err(AptosError::api_with_details(
-                status.as_u16(),
-                message,
-                error_code,
-                vm_error_code,
-            ))
+            Err(Self::error_from_response(response).await)
         }
     }
 
@@ -1209,6 +1251,59 @@ impl FullnodeClient {
     ) -> AptosResult<AptosResponse<T>> {
         let max_response_size = self.config.pool_config().max_response_size;
         Self::handle_response_static(response, max_response_size).await
+    }
+}
+
+/// Decodes the response of a BCS view call (see [`FullnodeClient::view_bcs`]).
+///
+/// The response is the number of return values followed by the values themselves:
+///
+/// * a function with one return value decodes as `T`,
+/// * a function with several decodes as a tuple, e.g. `(u64, bool)`,
+/// * a function with none decodes as `()`.
+///
+/// # Errors
+///
+/// Returns an error if the bytes are not a valid response or do not match `T`
+/// exactly; bytes left over after decoding `T` are an error.
+pub fn decode_view_bcs<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> AptosResult<T> {
+    // The count is a ULEB128 u32. Its value is not needed: the length of the
+    // encoding is, and a mismatch with `T` shows up as missing or extra bytes.
+    let count_len = bytes
+        .iter()
+        .take(5)
+        .position(|b| b & 0x80 == 0)
+        .ok_or_else(|| AptosError::Bcs("view response has no return value count".into()))?
+        + 1;
+    aptos_bcs::from_bytes(&bytes[count_len..]).map_err(AptosError::bcs)
+}
+
+/// Whether a failed submission attempt may still have reached the node.
+fn is_ambiguous_submission_error(error: &AptosError) -> bool {
+    match error {
+        // Failing to connect is the one transport error where the request is
+        // known not to have been sent.
+        #[cfg(not(target_arch = "wasm32"))]
+        AptosError::Http(e) => !(e.is_connect() || e.is_builder()),
+        #[cfg(target_arch = "wasm32")]
+        AptosError::Http(_) => true,
+        // A success status whose body could not be used: the node accepted it.
+        AptosError::Json(_) => true,
+        AptosError::Api { status_code, .. } => {
+            *status_code == 408 || *status_code >= 500 || (200..300).contains(status_code)
+        }
+        _ => false,
+    }
+}
+
+/// Whether an error while polling for a transaction is worth polling through.
+fn is_transient_poll_error(error: &AptosError) -> bool {
+    match error {
+        AptosError::Http(_) | AptosError::RateLimited { .. } => true,
+        AptosError::Api { status_code, .. } => {
+            matches!(status_code, 404 | 408 | 429) || *status_code >= 500
+        }
+        _ => false,
     }
 }
 
@@ -2503,38 +2598,353 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_wait_for_transaction_propagates_non_404_error() {
-        let server = MockServer::start().await;
+    const TXN_HASH: &str = "0x0000000000000000000000000000000000000000000000000000000000000003";
 
-        // A non-404 polling error (e.g. 500) must be propagated immediately
-        // rather than being swallowed as "not committed yet".
+    /// Answers by-hash lookups with `responses` in order, repeating the last one.
+    async fn mount_lookups(server: &MockServer, responses: Vec<ResponseTemplate>) {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
         Mock::given(method("GET"))
             .and(path_regex(r"^/v1/transactions/by_hash/0x[0-9a-f]+$"))
-            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
-                "message": "boom"
-            })))
+            .respond_with(move |_: &wiremock::Request| {
+                let i = calls.fetch_add(1, Ordering::Relaxed);
+                responses[i.min(responses.len() - 1)].clone()
+            })
+            .mount(server)
+            .await;
+    }
+
+    fn committed(success: bool) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "version": "1", "hash": TXN_HASH, "success": success, "vm_status": "status"
+        }))
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_transaction_propagates_client_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(403))
             .expect(1)
             .mount(&server)
             .await;
 
-        let client = create_mock_client(&server);
-        let hash = HashValue::from_hex(
-            "0x0000000000000000000000000000000000000000000000000000000000000003",
-        )
-        .unwrap();
-        let err = client
-            .wait_for_transaction(&hash, Some(Duration::from_secs(5)))
+        let err = create_mock_client(&server)
+            .wait_for_transaction(
+                &HashValue::from_hex(TXN_HASH).unwrap(),
+                Some(Duration::from_secs(5)),
+            )
             .await
             .unwrap_err();
-
         assert!(matches!(
             err,
             AptosError::Api {
-                status_code: 500,
+                status_code: 403,
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_transaction_polls_through_transient_errors() {
+        let server = MockServer::start().await;
+        mount_lookups(
+            &server,
+            vec![
+                ResponseTemplate::new(500),
+                ResponseTemplate::new(429),
+                ResponseTemplate::new(408),
+                committed(true),
+            ],
+        )
+        .await;
+
+        create_mock_client(&server)
+            .wait_for_transaction(
+                &HashValue::from_hex(TXN_HASH).unwrap(),
+                Some(Duration::from_secs(10)),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_transaction_timeout_bounds_retry_after() {
+        // Retries are enabled: they must not run on top of the polling loop.
+        let server = MockServer::start().await;
+        mount_lookups(
+            &server,
+            vec![ResponseTemplate::new(429).insert_header("retry-after", "60")],
+        )
+        .await;
+        let config = AptosConfig::custom(&format!("{}/v1", server.uri())).unwrap();
+        let client = FullnodeClient::new(config).unwrap();
+
+        let start = std::time::Instant::now();
+        let err = client
+            .wait_for_transaction(
+                &HashValue::from_hex(TXN_HASH).unwrap(),
+                Some(Duration::from_secs(1)),
+            )
+            .await
+            .unwrap_err();
+        assert!(start.elapsed() < Duration::from_millis(2500));
+        let message = err.to_string();
+        assert!(message.contains(TXN_HASH), "{message}");
+        match err {
+            AptosError::TransactionTimeout { last_error, .. } => assert!(matches!(
+                last_error.as_deref(),
+                Some(AptosError::RateLimited { .. })
+            )),
+            other => panic!("expected TransactionTimeout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_transaction_timeout_bounds_a_hung_request() {
+        let server = MockServer::start().await;
+        mount_lookups(
+            &server,
+            vec![committed(true).set_delay(Duration::from_secs(20))],
+        )
+        .await;
+
+        let start = std::time::Instant::now();
+        let err = create_mock_client(&server)
+            .wait_for_transaction(
+                &HashValue::from_hex(TXN_HASH).unwrap(),
+                Some(Duration::from_millis(500)),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.is_timeout());
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_transaction_polls_at_the_deadline() {
+        // Polls at 0, 200 and 600 ms; the next would be at 1400 ms. Without a poll
+        // at the 1000 ms deadline the commit would be reported as a timeout.
+        let server = MockServer::start().await;
+        mount_lookups(
+            &server,
+            vec![
+                ResponseTemplate::new(404),
+                ResponseTemplate::new(404),
+                ResponseTemplate::new(404),
+                committed(true),
+            ],
+        )
+        .await;
+
+        create_mock_client(&server)
+            .wait_for_transaction(
+                &HashValue::from_hex(TXN_HASH).unwrap(),
+                Some(Duration::from_secs(1)),
+            )
+            .await
+            .unwrap();
+    }
+
+    // === ambiguous submissions ===
+
+    /// Answers submissions with `responses` in order, repeating the last one.
+    async fn mount_submits(server: &MockServer, responses: Vec<ResponseTemplate>) {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        Mock::given(method("POST"))
+            .and(path("/v1/transactions"))
+            .respond_with(move |_: &wiremock::Request| {
+                let i = calls.fetch_add(1, Ordering::Relaxed);
+                responses[i.min(responses.len() - 1)].clone()
+            })
+            .mount(server)
+            .await;
+    }
+
+    fn sequence_number_too_old() -> ResponseTemplate {
+        ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "message": "Invalid transaction: Type: Validation Code: SEQUENCE_NUMBER_TOO_OLD",
+            "error_code": "vm_error",
+            "vm_error_code": 3
+        }))
+    }
+
+    fn retrying_client(server: &MockServer) -> FullnodeClient {
+        let config = AptosConfig::custom(&format!("{}/v1", server.uri()))
+            .unwrap()
+            .with_retry(
+                RetryConfig::builder()
+                    .max_retries(2)
+                    .initial_delay_ms(1)
+                    .build(),
+            );
+        FullnodeClient::new(config).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_submit_finds_transaction_committed_by_an_earlier_attempt() {
+        let server = MockServer::start().await;
+        mount_submits(
+            &server,
+            vec![ResponseTemplate::new(504), sequence_number_too_old()],
+        )
+        .await;
+        mount_lookups(&server, vec![ResponseTemplate::new(404), committed(true)]).await;
+
+        let signed = create_minimal_signed_transaction();
+        let pending = retrying_client(&server)
+            .submit_transaction(&signed)
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(pending.hash, signed.hash().unwrap());
+        assert_eq!(
+            pending.sequence_number,
+            signed.raw_txn.sequence_number.to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_submit_unknown_outcome_carries_the_hash() {
+        // Also with retries disabled: one 5xx is enough to be unsure.
+        let server = MockServer::start().await;
+        mount_submits(&server, vec![ResponseTemplate::new(502)]).await;
+        mount_lookups(&server, vec![ResponseTemplate::new(404)]).await;
+
+        let signed = create_minimal_signed_transaction();
+        let err = create_mock_client(&server)
+            .submit_transaction(&signed)
+            .await
+            .unwrap_err();
+        match err {
+            AptosError::SubmissionUnknown { hash, source } => {
+                assert_eq!(hash, signed.hash().unwrap().to_string());
+                assert!(matches!(
+                    *source,
+                    AptosError::Api {
+                        status_code: 502,
+                        ..
+                    }
+                ));
+            }
+            other => panic!("expected SubmissionUnknown, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_submit_accepted_with_unreadable_body_is_resolved_by_hash() {
+        let server = MockServer::start().await;
+        mount_submits(
+            &server,
+            vec![ResponseTemplate::new(202).set_body_string("<html>")],
+        )
+        .await;
+        mount_lookups(
+            &server,
+            vec![
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "type": "pending_transaction" })),
+            ],
+        )
+        .await;
+
+        let signed = create_minimal_signed_transaction();
+        let pending = create_mock_client(&server)
+            .submit_transaction(&signed)
+            .await
+            .unwrap();
+        assert_eq!(pending.data.hash, signed.hash().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_submit_definite_rejection_is_not_looked_up() {
+        // The first attempt is rejected outright: the sequence number was used by
+        // some other transaction and this one never reached the chain.
+        let server = MockServer::start().await;
+        mount_submits(&server, vec![sequence_number_too_old()]).await;
+        Mock::given(method("GET"))
+            .respond_with(committed(true))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let err = retrying_client(&server)
+            .submit_transaction(&create_minimal_signed_transaction())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AptosError::Api {
+                vm_error_code: Some(3),
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_submit_connection_refused_is_not_ambiguous() {
+        let config = AptosConfig::custom("http://127.0.0.1:1/v1")
+            .unwrap()
+            .without_retry();
+        let err = FullnodeClient::new(config)
+            .unwrap()
+            .submit_transaction(&create_minimal_signed_transaction())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AptosError::Http(_)), "{err:?}");
+    }
+
+    // === api key ===
+
+    #[tokio::test]
+    async fn test_api_key_is_sent() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer test-key",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config = AptosConfig::custom(&format!("{}/v1", server.uri()))
+            .unwrap()
+            .with_api_key("test-key")
+            .without_retry();
+        FullnodeClient::new(config)
+            .unwrap()
+            .get_transaction_by_version(1)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_long_error_body_keeps_message_and_codes() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "message": format!("Move abort {}", "x".repeat(20_000)),
+                "error_code": "vm_error",
+                "vm_error_code": 4016
+            })))
+            .mount(&server)
+            .await;
+
+        match create_mock_client(&server).get_ledger_info().await {
+            Err(AptosError::Api {
+                message,
+                error_code,
+                vm_error_code,
+                ..
+            }) => {
+                assert!(message.starts_with("Move abort"));
+                assert!(message.len() <= crate::config::MAX_ERROR_MESSAGE_SIZE);
+                assert_eq!(error_code.as_deref(), Some("vm_error"));
+                assert_eq!(vm_error_code, Some(4016));
+            }
+            other => panic!("expected Api error, got {other:?}"),
+        }
     }
 
     // === view_bcs ===
@@ -2565,6 +2975,56 @@ mod tests {
             .unwrap();
 
         assert_eq!(result.data, raw);
+    }
+
+    #[tokio::test]
+    async fn test_view_bcs_sends_a_bcs_view_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/view"))
+            .and(wiremock::matchers::header(
+                "content-type",
+                "application/x.aptos.view_function+bcs",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0u8]))
+            .mount(&server)
+            .await;
+
+        create_mock_client(&server)
+            .view_bcs(
+                "0x1::m::f",
+                vec!["u64".to_string()],
+                vec![aptos_bcs::to_bytes("hi").unwrap()],
+            )
+            .await
+            .unwrap();
+
+        let mut expected = AccountAddress::ONE.to_bytes().to_vec();
+        expected.extend([1, b'm', 1, b'f']);
+        expected.extend([1, 2]); // one type argument, u64
+        expected.extend([1, 3, 2, b'h', b'i']); // one argument of 3 bytes
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests[0].body, expected);
+    }
+
+    #[test]
+    fn test_decode_view_bcs() {
+        // Captured from mainnet: 0x1::staking_config::reward_rate() -> (u64, u64).
+        let reward_rate = const_hex::decode("023f420f00000000009d14173927000000").unwrap();
+        assert_eq!(
+            decode_view_bcs::<(u64, u64)>(&reward_rate).unwrap(),
+            (999_999, 168_461_538_461)
+        );
+        // One value, decoded as itself and not as a one-element vector.
+        assert!(decode_view_bcs::<bool>(&[1, 1]).unwrap());
+        assert_eq!(decode_view_bcs::<Vec<u8>>(&[1, 2, 8, 9]).unwrap(), [8, 9]);
+        decode_view_bcs::<()>(&[0]).unwrap();
+
+        // Too few or too many bytes for the requested type.
+        assert!(decode_view_bcs::<u64>(&reward_rate).is_err());
+        assert!(decode_view_bcs::<(u64, u64, u64)>(&reward_rate).is_err());
+        assert!(decode_view_bcs::<()>(&[]).is_err());
+        assert!(decode_view_bcs::<()>(&[0x80; 8]).is_err());
     }
 
     #[tokio::test]
@@ -2698,11 +3158,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_api_error_non_json_body_uses_default_message() {
+    async fn test_api_error_non_json_body_is_the_message() {
         let server = MockServer::start().await;
 
-        // When the error body is not valid JSON, the SDK falls back to the
-        // "Unknown error" message and leaves the optional fields empty.
+        // When the error body is not valid JSON, the SDK surfaces it as the
+        // message and leaves the optional fields empty.
         Mock::given(method("GET"))
             .and(path("/v1"))
             .respond_with(ResponseTemplate::new(403).set_body_string("Forbidden (plain text)"))
@@ -2721,7 +3181,7 @@ mod tests {
                 vm_error_code,
             } => {
                 assert_eq!(status_code, 403);
-                assert_eq!(message, "Unknown error");
+                assert_eq!(message, "Forbidden (plain text)");
                 assert!(error_code.is_none());
                 assert!(vm_error_code.is_none());
             }

@@ -18,7 +18,7 @@ mod faucet;
 mod indexer;
 
 pub use ans::{AnsClient, AnsName};
-pub use fullnode::FullnodeClient;
+pub use fullnode::{FullnodeClient, decode_view_bcs};
 pub use response::{AptosResponse, GasEstimation, LedgerInfo, PendingTransaction};
 
 #[cfg(feature = "faucet")]
