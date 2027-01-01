@@ -9,6 +9,7 @@ use aptos_sdk::{Aptos, AptosConfig, aptos_bcs};
 use serde_json::json;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
 
+#[allow(clippy::too_many_arguments)] // `quote` takes one of each type
 mod from_macro {
     aptos_sdk_macros::aptos_contract_file!("tests/bindings/abi.json", KitchenSink);
 }

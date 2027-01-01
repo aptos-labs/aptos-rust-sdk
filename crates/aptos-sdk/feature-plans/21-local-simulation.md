@@ -247,7 +247,7 @@ for event in result.events() {
 
 | Category | Detected By |
 |----------|-------------|
-| `InsufficientBalance` | "INSUFFICIENT", "NOT_ENOUGH" |
+| `InsufficientBalance` | "INSUFFICIENT_BALANCE", or `EINSUFFICIENT_BALANCE` from an `0x1` module |
 | `SequenceNumber` | "SEQUENCE_NUMBER" |
 | `OutOfGas` | "OUT_OF_GAS" |
 | `MoveAbort` | "ABORT" |

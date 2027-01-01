@@ -504,14 +504,11 @@ impl EnrichedFunctionInfo {
 
         // Create enriched params
         let mut used_names: HashSet<String> = RESERVED_PARAM_NAMES.map(ToString::to_string).into();
-        let mut source_idx = 0;
         for (i, move_type) in abi_params.iter().enumerate() {
             let is_signer = move_type == "&signer" || move_type == "signer";
 
             // Get name from source if available
-            let source_name = source_names.get(source_idx);
-            source_idx += 1;
-            let name = match source_name {
+            let name = match source_names.get(i) {
                 Some(name) if name != "_" => name.clone(),
                 // Generate a meaningful name based on type
                 _ => Self::generate_param_name(move_type, i),

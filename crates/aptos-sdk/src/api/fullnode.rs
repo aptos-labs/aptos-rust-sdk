@@ -159,7 +159,7 @@ impl FullnodeClient {
             type_args,
             args,
             JSON_CONTENT_TYPE,
-            |response, max| Self::handle_response_static(response, max),
+            Self::handle_response_static,
         )
         .await
     }
