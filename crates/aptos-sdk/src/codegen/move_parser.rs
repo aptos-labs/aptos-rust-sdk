@@ -7,7 +7,8 @@
 //!
 //! This information is combined with ABI data to generate more readable bindings.
 
-use std::collections::HashMap;
+use crate::codegen::types::to_snake_case;
+use std::collections::{HashMap, HashSet};
 
 /// Information extracted from a Move function definition.
 #[derive(Debug, Clone, Default)]
@@ -444,6 +445,9 @@ impl MoveSourceParser {
     }
 }
 
+/// Names that the generated functions use themselves.
+const RESERVED_PARAM_NAMES: [&str; 4] = ["aptos", "type_args", "function_id", "args"];
+
 /// Merges Move source information with ABI function parameters.
 #[derive(Debug, Clone)]
 pub struct EnrichedFunctionInfo {
@@ -499,19 +503,20 @@ impl EnrichedFunctionInfo {
         }
 
         // Create enriched params
+        let mut used_names: HashSet<String> = RESERVED_PARAM_NAMES.map(ToString::to_string).into();
         let mut source_idx = 0;
         for (i, move_type) in abi_params.iter().enumerate() {
             let is_signer = move_type == "&signer" || move_type == "signer";
 
             // Get name from source if available
-            let name = if source_idx < source_names.len() {
-                let name = source_names[source_idx].clone();
-                source_idx += 1;
-                name
-            } else {
+            let source_name = source_names.get(source_idx);
+            source_idx += 1;
+            let name = match source_name {
+                Some(name) if name != "_" => name.clone(),
                 // Generate a meaningful name based on type
-                Self::generate_param_name(move_type, i)
+                _ => Self::generate_param_name(move_type, i),
             };
+            let name = Self::unique_name(name, &mut used_names);
 
             info.params.push(EnrichedParam {
                 name,
@@ -521,6 +526,17 @@ impl EnrichedFunctionInfo {
         }
 
         info
+    }
+
+    /// Returns `name`, with a number appended if it is already in use.
+    fn unique_name(name: String, used_names: &mut HashSet<String>) -> String {
+        let mut unique = name.clone();
+        let mut n = 2;
+        while !used_names.insert(to_snake_case(&unique)) {
+            unique = format!("{name}_{n}");
+            n += 1;
+        }
+        unique
     }
 
     /// Generates a parameter name based on its type.
@@ -715,5 +731,32 @@ module my_addr::my_token {
         assert_eq!(enriched.params[0].name, "account");
         assert_eq!(enriched.params[1].name, "addr");
         assert_eq!(enriched.params[2].name, "amount");
+    }
+
+    #[test]
+    fn test_param_names_are_unique() {
+        let names = |params: &[&str], source: Option<&MoveFunctionInfo>| -> Vec<String> {
+            let params: Vec<String> = params.iter().map(ToString::to_string).collect();
+            EnrichedFunctionInfo::from_abi_and_source("f", &params, 0, source)
+                .params
+                .into_iter()
+                .map(|p| p.name)
+                .collect()
+        };
+        assert_eq!(
+            names(&["&signer", "u64", "u64", "address", "u8"], None),
+            ["account", "amount", "amount_2", "addr", "amount_3"]
+        );
+
+        let source = MoveFunctionInfo {
+            param_names: ["args", "aptos", "_", "amount"]
+                .map(ToString::to_string)
+                .into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            names(&["u64"; 4], Some(&source)),
+            ["args_2", "aptos_2", "amount", "amount_2"]
+        );
     }
 }

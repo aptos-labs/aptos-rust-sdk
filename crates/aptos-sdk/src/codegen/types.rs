@@ -72,6 +72,10 @@ impl RustType {
 pub struct MoveTypeMapper {
     /// Custom type mappings.
     custom_mappings: HashMap<String, RustType>,
+    /// Structs that exist in the generated module: the Move type without type
+    /// arguments, and the number of type parameters. If unset, every struct is
+    /// assumed to exist.
+    generated_structs: Option<HashMap<String, usize>>,
 }
 
 impl Default for MoveTypeMapper {
@@ -85,12 +89,19 @@ impl MoveTypeMapper {
     pub fn new() -> Self {
         Self {
             custom_mappings: HashMap::new(),
+            generated_structs: None,
         }
     }
 
     /// Adds a custom type mapping.
     pub fn add_mapping(&mut self, move_type: impl Into<String>, rust_type: RustType) {
         self.custom_mappings.insert(move_type.into(), rust_type);
+    }
+
+    /// Limits struct types to the given ones. Others map to `serde_json::Value`, as
+    /// there is no definition the generated code could refer to.
+    pub(crate) fn set_generated_structs(&mut self, structs: HashMap<String, usize>) {
+        self.generated_structs = Some(structs);
     }
 
     /// Maps a Move type string to a Rust type.
@@ -135,26 +146,38 @@ impl MoveTypeMapper {
             return RustType::new(format!("Vec<{}>", inner_type.path));
         }
 
+        // Compare the type itself, not its arguments: `Option<String>` is no `String`.
+        let (base, type_args) = split_type_args(move_type);
+
         // Handle Option types (0x1::option::Option<T>)
-        if move_type.contains("::option::Option<")
-            && let Some(start) = move_type.find("Option<")
+        if base.ends_with("::option::Option")
+            && let Some(inner) = type_args
         {
-            let rest = &move_type[start + 7..];
-            if let Some(end) = rest.rfind('>') {
-                let inner = &rest[..end];
-                let inner_type = self.map_type(inner);
-                return RustType::new(format!("Option<{}>", inner_type.path));
-            }
+            return RustType::new(format!("Option<{}>", self.map_type(inner).path));
         }
 
         // Handle String type
-        if move_type == "0x1::string::String" || move_type.ends_with("::string::String") {
+        if base.ends_with("::string::String") {
             return RustType::new("String");
         }
 
         // Handle Object types
-        if move_type.contains("::object::Object<") {
+        if base.ends_with("::object::Object") && type_args.is_some() {
             return RustType::new("AccountAddress").with_doc("Object address");
+        }
+
+        if let Some(structs) = &self.generated_structs {
+            let Some(type_params) = structs.get(base) else {
+                return RustType::new("serde_json::Value")
+                    .with_doc(format!("Move type: {move_type}"));
+            };
+            if *type_params > 0 {
+                // The type parameters are only markers in the generated structs.
+                let name = to_pascal_case(base.rsplit("::").next().unwrap_or(base));
+                let args = vec!["()"; *type_params].join(", ");
+                return RustType::new(format!("{name}<{args}>"))
+                    .with_doc(format!("Move type: {move_type}"));
+            }
         }
 
         // Handle generic struct types (e.g., 0x1::coin::Coin<0x1::aptos_coin::AptosCoin>)
@@ -199,6 +222,14 @@ impl MoveTypeMapper {
     /// (e.g., &signer is always the sender)
     pub fn is_signer_param(&self, move_type: &str) -> bool {
         move_type == "&signer" || move_type == "signer"
+    }
+}
+
+/// Splits `0x1::m::S<A, B>` into `0x1::m::S` and `A, B`.
+pub(crate) fn split_type_args(move_type: &str) -> (&str, Option<&str>) {
+    match move_type.split_once('<') {
+        Some((base, args)) => (base, args.strip_suffix('>')),
+        None => (move_type, None),
     }
 }
 
@@ -362,6 +393,28 @@ mod tests {
         let mapper = MoveTypeMapper::new();
         let result = mapper.map_type("0x1::option::Option<u64>");
         assert_eq!(result.path, "Option<u64>");
+    }
+
+    #[test]
+    fn test_mapper_looks_at_the_outer_type() {
+        let mapper = MoveTypeMapper::new();
+        for (move_type, rust_type) in [
+            ("0x1::option::Option<0x1::string::String>", "Option<String>"),
+            (
+                "0x1::option::Option<0x1::object::Object<0x1::coin::Coin>>",
+                "Option<AccountAddress>",
+            ),
+            (
+                "vector<0x1::option::Option<vector<u8>>>",
+                "Vec<Option<Vec<u8>>>",
+            ),
+            (
+                "0x1::object::Object<0x1::option::Option<u64>>",
+                "AccountAddress",
+            ),
+        ] {
+            assert_eq!(mapper.map_type(move_type).path, rust_type);
+        }
     }
 
     #[test]

@@ -17,6 +17,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `serde_json`'s `arbitrary_precision` feature), which makes the
   trybuild UI tests fail before compilation. Revisit once upstream
   fixes the manifest round-trip.
+- The structs in generated bindings use `aptos_sdk::types::move_json`, which is
+  new in the `aptos-sdk` release that follows 0.10.0. **Release this as an
+  incompatible version**, so that Cargo does not combine it with an older SDK.
+
+### Fixed
+- Parameters of the same type without a name from Move source got the same name,
+  so `aptos_contract!` bindings did not compile. They are now numbered (`amount`,
+  `amount_2`), as are parameters named `aptos` or `type_args`.
+- Functions with type parameters but no other parameters did not compile.
+- `Option<String>` was treated as `String`, so the argument was encoded wrongly.
+- JSON view arguments have the types the API expects: numbers for `u8` to `u32`,
+  `true` or `false` for `bool`, strings for larger integers inside vectors, and
+  `{"vec": [...]}` for options.
+- Structs can be deserialized from API JSON, where `u64` is a string.
 
 ## [0.3.2] - 2026-09-18
 

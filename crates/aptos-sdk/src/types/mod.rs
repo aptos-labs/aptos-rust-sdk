@@ -7,6 +7,7 @@ mod address;
 mod chain_id;
 mod events;
 mod hash;
+pub mod move_json;
 mod move_types;
 mod resources;
 

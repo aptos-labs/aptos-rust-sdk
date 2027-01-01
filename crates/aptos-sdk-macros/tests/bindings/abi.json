@@ -1,0 +1,109 @@
+{
+  "address": "0xabc",
+  "name": "kitchen_sink",
+  "friends": [],
+  "exposed_functions": [
+    {
+      "name": "swap",
+      "visibility": "public",
+      "is_entry": true,
+      "is_view": false,
+      "generic_type_params": [{"constraints": []}],
+      "params": ["&signer", "u64", "u64", "address", "address"],
+      "return": []
+    },
+    {
+      "name": "set_name",
+      "visibility": "public",
+      "is_entry": true,
+      "is_view": false,
+      "generic_type_params": [],
+      "params": [
+        "&signer",
+        "0x1::option::Option<0x1::string::String>",
+        "0x1::option::Option<0x1::object::Object<0xabc::kitchen_sink::Pool>>",
+        "vector<vector<u8>>"
+      ],
+      "return": []
+    },
+    {
+      "name": "quote",
+      "visibility": "public",
+      "is_entry": false,
+      "is_view": true,
+      "generic_type_params": [],
+      "params": [
+        "bool",
+        "u8",
+        "u16",
+        "u32",
+        "u64",
+        "u128",
+        "u256",
+        "address",
+        "0x1::string::String",
+        "vector<u8>",
+        "vector<u64>",
+        "vector<vector<u8>>",
+        "vector<bool>",
+        "0x1::object::Object<0xabc::kitchen_sink::Pool>",
+        "vector<0x1::object::Object<0xabc::kitchen_sink::Pool>>",
+        "0x1::option::Option<u64>",
+        "0x1::option::Option<0x1::string::String>"
+      ],
+      "return": ["u64", "0x1::option::Option<0x1::string::String>"]
+    },
+    {
+      "name": "match",
+      "visibility": "public",
+      "is_entry": true,
+      "is_view": true,
+      "generic_type_params": [{"constraints": []}],
+      "params": [],
+      "return": []
+    }
+  ],
+  "structs": [
+    {
+      "name": "Pool",
+      "is_native": false,
+      "abilities": ["key"],
+      "generic_type_params": [],
+      "fields": [
+        {"name": "reserves", "type": "vector<u64>"},
+        {"name": "limits", "type": "0xabc::kitchen_sink::Limits<0x1::aptos_coin::AptosCoin>"},
+        {"name": "history", "type": "vector<0xabc::kitchen_sink::SwapEvent>"},
+        {"name": "fees", "type": "0x1::coin::Coin<0x1::aptos_coin::AptosCoin>"},
+        {"name": "type", "type": "u8"},
+        {"name": "ref", "type": "0x1::object::ExtendRef"}
+      ]
+    },
+    {
+      "name": "Limits",
+      "is_native": false,
+      "abilities": ["store"],
+      "generic_type_params": [{"constraints": []}],
+      "fields": [{"name": "maximum", "type": "0x1::option::Option<u128>"}]
+    },
+    {
+      "name": "SwapEvent",
+      "is_native": false,
+      "abilities": ["drop", "store"],
+      "generic_type_params": [],
+      "fields": [
+        {"name": "sender", "type": "address"},
+        {"name": "amount_in", "type": "u64"},
+        {"name": "amount_out", "type": "u256"},
+        {"name": "memo", "type": "vector<u8>"},
+        {"name": "referrer", "type": "0x1::option::Option<0x1::string::String>"}
+      ]
+    },
+    {
+      "name": "GenericEvent",
+      "is_native": false,
+      "abilities": ["drop", "store"],
+      "generic_type_params": [{"constraints": []}],
+      "fields": [{"name": "amount", "type": "u64"}]
+    }
+  ]
+}

@@ -32,6 +32,7 @@ serde_json = { workspace = true }
 aptos-sdk = { path = "../aptos-sdk" }
 tokio = { workspace = true, features = ["full", "test-util"] }
 trybuild = { workspace = true }
+wiremock = "0.6.5"
 
 [package.metadata.docs.rs]
 all-features = true

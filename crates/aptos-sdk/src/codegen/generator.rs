@@ -2,7 +2,7 @@
 
 use crate::api::response::{MoveFunction, MoveModuleABI, MoveStructDef, MoveStructField};
 use crate::codegen::move_parser::{EnrichedFunctionInfo, MoveModuleInfo};
-use crate::codegen::types::{MoveTypeMapper, to_pascal_case, to_snake_case};
+use crate::codegen::types::{MoveTypeMapper, split_type_args, to_pascal_case, to_snake_case};
 use crate::error::{AptosError, AptosResult};
 use std::fmt::Write;
 
@@ -128,7 +128,19 @@ pub struct ModuleGenerator<'a> {
 impl<'a> ModuleGenerator<'a> {
     /// Creates a new generator for the given ABI.
     #[must_use]
-    pub fn new(abi: &'a MoveModuleABI, config: GeneratorConfig) -> Self {
+    pub fn new(abi: &'a MoveModuleABI, mut config: GeneratorConfig) -> Self {
+        let generated_structs = abi
+            .structs
+            .iter()
+            .filter(|s| config.generate_structs && !s.is_native)
+            .map(|s| {
+                (
+                    format!("{}::{}::{}", abi.address, abi.name, s.name),
+                    s.generic_type_params.len(),
+                )
+            })
+            .collect();
+        config.type_mapper.set_generated_structs(generated_structs);
         Self {
             abi,
             config,
@@ -215,7 +227,9 @@ impl<'a> ModuleGenerator<'a> {
             .abi
             .structs
             .iter()
-            .filter(|s| s.name.ends_with("Event") && !s.is_native)
+            .filter(|s| {
+                s.name.ends_with("Event") && !s.is_native && s.generic_type_params.is_empty()
+            })
             .collect();
 
         if event_structs.is_empty() {
@@ -466,17 +480,7 @@ impl<'a> ModuleGenerator<'a> {
     /// Writes a struct field.
     fn write_struct_field(&self, output: &mut String, field: &MoveStructField) -> std::fmt::Result {
         let rust_type = self.config.type_mapper.map_type(&field.typ);
-        let rust_name = to_snake_case(&field.name);
-
-        // Handle reserved Rust keywords. `self`/`Self`/`crate`/`super` cannot be
-        // written as raw identifiers, so they are escaped with a trailing
-        // underscore; the rest use the `r#` raw form.
-        let rust_name = match rust_name.as_str() {
-            "type" => "r#type".to_string(),
-            "self" => "self_".to_string(),
-            "move" => "r#move".to_string(),
-            _ => rust_name,
-        };
+        let rust_name = Self::safe_param_name(&field.name);
 
         if let Some(doc) = &rust_type.doc {
             // SECURITY: Sanitize doc strings derived from ABI to prevent code injection
@@ -492,6 +496,12 @@ impl<'a> ModuleGenerator<'a> {
                 sanitize_abi_string(&field.name)
             )?;
         }
+
+        // Accept the JSON form of the API, in which e.g. a `u64` is a string.
+        writeln!(
+            output,
+            "    #[serde(deserialize_with = \"::aptos_sdk::types::move_json::deserialize\")]"
+        )?;
 
         writeln!(output, "    pub {}: {},", rust_name, rust_type.path)
     }
@@ -523,7 +533,7 @@ impl<'a> ModuleGenerator<'a> {
 
     /// Writes a single entry function wrapper.
     fn write_entry_function(&self, output: &mut String, func: &MoveFunction) -> std::fmt::Result {
-        let rust_name = to_snake_case(&func.name);
+        let rust_name = Self::safe_param_name(&func.name);
         let enriched = self.get_enriched_function(func);
 
         // Get non-signer parameters with their enriched names
@@ -703,6 +713,8 @@ impl<'a> ModuleGenerator<'a> {
             "as" => "r#as".to_string(),
             "true" => "r#true".to_string(),
             "false" => "r#false".to_string(),
+            "abstract" | "become" | "box" | "do" | "final" | "gen" | "macro" | "override"
+            | "priv" | "try" | "typeof" | "unsized" | "virtual" | "yield" => format!("r#{snake}"),
             _ => snake,
         }
     }
@@ -825,7 +837,7 @@ impl<'a> ModuleGenerator<'a> {
         writeln!(output, "    let args = vec![")?;
         for (name, move_type, _) in &params {
             let safe_name = Self::safe_param_name(name);
-            let arg_expr = self.view_arg_json_expr(move_type, &safe_name);
+            let arg_expr = Self::view_arg_json_expr(move_type, &safe_name, false);
             writeln!(output, "        {arg_expr},")?;
         }
         writeln!(output, "    ];")?;
@@ -845,20 +857,31 @@ impl<'a> ModuleGenerator<'a> {
         writeln!(output)
     }
 
-    /// Creates a JSON expression for a view function argument.
-    #[allow(clippy::unused_self)] // Some methods take &self for future extensibility
-    fn view_arg_json_expr(&self, move_type: &str, var_name: &str) -> String {
-        match move_type {
-            "address" => format!("serde_json::json!({var_name}.to_string())"),
-            "bool" | "u8" | "u16" | "u32" | "u64" | "u128" => {
+    /// Creates an expression for the JSON form of a view function argument.
+    ///
+    /// The API takes integers from `u64` up as strings and smaller ones as numbers.
+    /// An object is its address, except as part of another value (`nested`).
+    fn view_arg_json_expr(move_type: &str, var_name: &str, nested: bool) -> String {
+        let (base, type_args) = split_type_args(move_type);
+        match (base, type_args) {
+            ("address" | "u64" | "u128", _) => {
                 format!("serde_json::json!({var_name}.to_string())")
             }
-            _ if move_type.starts_with("vector<u8>") => {
-                format!("serde_json::json!(::aptos_sdk::const_hex::encode({var_name}))")
+            ("vector", Some("u8")) => {
+                format!("serde_json::json!(::aptos_sdk::const_hex::encode(&{var_name}))")
             }
-            "0x1::string::String" => format!("serde_json::json!({var_name})"),
-            _ if move_type.ends_with("::string::String") => {
-                format!("serde_json::json!({var_name})")
+            ("vector", Some(inner)) => {
+                let item = Self::view_arg_json_expr(inner, "v", true);
+                format!("serde_json::Value::Array({var_name}.iter().map(|v| {item}).collect())")
+            }
+            (_, Some(inner)) if base.ends_with("::option::Option") => {
+                let item = Self::view_arg_json_expr(inner, "v", true);
+                format!(
+                    "serde_json::json!({{\"vec\": {var_name}.iter().map(|v| {item}).collect::<Vec<_>>()}})"
+                )
+            }
+            _ if nested && base.ends_with("::object::Object") => {
+                format!("serde_json::json!({{\"inner\": {var_name}.to_string()}})")
             }
             _ => format!("serde_json::json!({var_name})"),
         }

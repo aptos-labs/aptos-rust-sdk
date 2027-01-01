@@ -4,6 +4,7 @@ use crate::abi::{MoveFunction, MoveModuleABI, MoveStructDef};
 use crate::parser::MoveSourceInfo;
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
+use std::collections::HashSet;
 use syn::Ident;
 
 /// Validates that a string is a valid Rust identifier before using it with `format_ident!`.
@@ -76,6 +77,7 @@ fn is_rust_keyword(name: &str) -> bool {
             | "box"
             | "do"
             | "final"
+            | "gen"
             | "macro"
             | "override"
             | "priv"
@@ -249,7 +251,9 @@ fn generate_struct(struct_def: &MoveStructDef) -> TokenStream {
                 Err(err) => return err,
             };
             let field_type = move_type_to_rust(&f.typ);
+            // Accept the JSON form of the API, in which e.g. a `u64` is a string.
             quote! {
+                #[serde(deserialize_with = "::aptos_sdk::types::move_json::deserialize")]
                 pub #field_name: #field_type
             }
         })
@@ -314,20 +318,11 @@ fn generate_entry_function(
     let source_func = source_info.and_then(|s| s.functions.get(&func.name));
 
     // Filter out signer params and get names
-    let params: Vec<_> = func
-        .params
-        .iter()
-        .enumerate()
+    let params: Vec<_> = param_idents(func, source_func)
+        .into_iter()
+        .zip(&func.params)
         .filter(|(_, p)| !is_signer_param(p))
-        .map(|(i, move_type)| {
-            let name = get_param_name(i, move_type, source_func);
-            let rust_type = move_type_to_rust(move_type);
-            (
-                format_ident!("{}", safe_ident(&name)),
-                rust_type,
-                move_type.clone(),
-            )
-        })
+        .map(|(name, move_type)| (name, move_type_to_rust(move_type), move_type.clone()))
         .collect();
 
     // Build param list for function signature
@@ -358,7 +353,7 @@ fn generate_entry_function(
         .unwrap_or_default();
 
     let type_args_param = if has_type_params {
-        quote! { , type_args: Vec<::aptos_sdk::types::TypeTag> }
+        quote! { type_args: Vec<::aptos_sdk::types::TypeTag> }
     } else {
         quote! {}
     };
@@ -378,7 +373,7 @@ fn generate_entry_function(
 
     quote! {
         #[doc = #full_doc]
-        pub fn #fn_name(&self, #(#param_defs),* #type_args_param) -> ::aptos_sdk::error::AptosResult<::aptos_sdk::transaction::TransactionPayload> {
+        pub fn #fn_name(&self, #(#param_defs,)* #type_args_param) -> ::aptos_sdk::error::AptosResult<::aptos_sdk::transaction::TransactionPayload> {
             let args = vec![
                 #(#arg_encodings),*
             ];
@@ -419,19 +414,10 @@ fn generate_view_function(
     let source_func = source_info.and_then(|s| s.functions.get(&func.name));
 
     // View functions can have any params
-    let params: Vec<_> = func
-        .params
-        .iter()
-        .enumerate()
-        .map(|(i, move_type)| {
-            let name = get_param_name(i, move_type, source_func);
-            let rust_type = move_type_to_rust(move_type);
-            (
-                format_ident!("{}", safe_ident(&name)),
-                rust_type,
-                move_type.clone(),
-            )
-        })
+    let params: Vec<_> = param_idents(func, source_func)
+        .into_iter()
+        .zip(&func.params)
+        .map(|(name, move_type)| (name, move_type_to_rust(move_type), move_type.clone()))
         .collect();
 
     // Build param list for function signature
@@ -445,7 +431,7 @@ fn generate_view_function(
     // Build JSON encoding for args (for JSON variant)
     let arg_encodings_json: Vec<_> = params
         .iter()
-        .map(|(name, _, move_type)| view_arg_encoding(name, move_type))
+        .map(|(name, _, move_type)| view_arg_encoding(&quote! { #name }, move_type, false))
         .collect();
 
     // Build BCS encoding for args (for BCS variant)
@@ -463,7 +449,7 @@ fn generate_view_function(
     let has_type_params = !func.generic_type_params.is_empty();
 
     let type_args_param = if has_type_params {
-        quote! { , type_args: Vec<String> }
+        quote! { type_args: Vec<String> }
     } else {
         quote! {}
     };
@@ -502,7 +488,7 @@ fn generate_view_function(
         pub async fn #fn_name(
             &self,
             aptos: &::aptos_sdk::Aptos,
-            #(#param_defs),*
+            #(#param_defs,)*
             #type_args_param
         ) -> ::aptos_sdk::error::AptosResult<#return_type> {
             let args = vec![
@@ -517,7 +503,7 @@ fn generate_view_function(
         pub async fn #fn_name_json(
             &self,
             aptos: &::aptos_sdk::Aptos,
-            #(#param_defs),*
+            #(#param_defs,)*
             #type_args_param
         ) -> ::aptos_sdk::error::AptosResult<Vec<serde_json::Value>> {
             let args = vec![
@@ -530,18 +516,66 @@ fn generate_view_function(
     }
 }
 
-/// Generates JSON encoding for a view function argument.
-fn view_arg_encoding(name: &Ident, move_type: &str) -> TokenStream {
-    match move_type {
-        "address" => quote! { serde_json::json!(#name.to_string()) },
-        "bool" | "u8" | "u16" | "u32" | "u64" | "u128" => {
-            quote! { serde_json::json!(#name.to_string()) }
+/// Generates an expression for the JSON form of a view function argument.
+///
+/// The API takes integers from `u64` up as strings and smaller ones as numbers. An
+/// object is its address, except as part of another value (`nested`).
+fn view_arg_encoding(value: &TokenStream, move_type: &str, nested: bool) -> TokenStream {
+    let item = |inner| view_arg_encoding(&quote! { v }, inner, true);
+    let (base, type_args) = split_type_args(move_type);
+    match (base, type_args) {
+        ("address" | "u64" | "u128", _) => {
+            quote! { serde_json::json!(#value.to_string()) }
         }
-        t if t.starts_with("vector<u8>") => {
-            quote! { serde_json::json!(::aptos_sdk::const_hex::encode(&#name)) }
+        ("vector", Some("u8")) => {
+            quote! { serde_json::json!(::aptos_sdk::const_hex::encode(&#value)) }
         }
-        _ => quote! { serde_json::json!(#name) },
+        ("vector", Some(inner)) => {
+            let item = item(inner);
+            quote! { serde_json::Value::Array(#value.iter().map(|v| #item).collect()) }
+        }
+        (_, Some(inner)) if base.ends_with("::option::Option") => {
+            let item = item(inner);
+            quote! {
+                serde_json::json!({ "vec": #value.iter().map(|v| #item).collect::<Vec<_>>() })
+            }
+        }
+        _ if nested && base.ends_with("::object::Object") => {
+            quote! { serde_json::json!({ "inner": #value.to_string() }) }
+        }
+        _ => quote! { serde_json::json!(#value) },
     }
+}
+
+/// Splits `0x1::m::S<A, B>` into `0x1::m::S` and `A, B`.
+fn split_type_args(move_type: &str) -> (&str, Option<&str>) {
+    match move_type.split_once('<') {
+        Some((base, args)) => (base, args.strip_suffix('>')),
+        None => (move_type, None),
+    }
+}
+
+/// Returns a distinct identifier for every parameter of a function.
+fn param_idents(
+    func: &MoveFunction,
+    source_func: Option<&crate::parser::MoveFunctionInfo>,
+) -> Vec<Ident> {
+    // Names that the generated functions use themselves.
+    let mut used: HashSet<String> = ["aptos", "type_args"].map(String::from).into();
+    func.params
+        .iter()
+        .enumerate()
+        .map(|(i, move_type)| {
+            let name = safe_ident(&get_param_name(i, move_type, source_func));
+            let mut unique = name.clone();
+            let mut n = 2;
+            while !used.insert(unique.clone()) {
+                unique = format!("{name}_{n}");
+                n += 1;
+            }
+            format_ident!("{}", unique)
+        })
+        .collect()
 }
 
 /// Gets a parameter name from source info or generates one.
@@ -553,6 +587,7 @@ fn get_param_name(
     // Try to get from source
     if let Some(func) = source_func
         && let Some(name) = func.param_names.get(index)
+        && name != "_"
     {
         return name.clone();
     }
@@ -586,28 +621,23 @@ fn move_type_to_rust(move_type: &str) -> TokenStream {
         // matching the Aptos API encoding).
         "u256" => quote! { ::aptos_sdk::transaction::MoveU256 },
         "address" | "&signer" | "signer" => quote! { ::aptos_sdk::types::AccountAddress },
-        t if t.starts_with("vector<u8>") => quote! { Vec<u8> },
-        t if t.starts_with("vector<") => {
-            // Extract inner type
-            let inner = &t[7..t.len() - 1];
-            let inner_type = move_type_to_rust(inner);
-            quote! { Vec<#inner_type> }
-        }
-        t if t.contains("::string::String") => quote! { String },
-        t if t.contains("::option::Option<") => {
-            // Extract inner type
-            if let Some(start) = t.find("Option<") {
-                let rest = &t[start + 7..];
-                if let Some(end) = rest.rfind('>') {
-                    let inner = &rest[..end];
-                    let inner_type = move_type_to_rust(inner);
-                    return quote! { Option<#inner_type> };
+        _ => {
+            // Compare the type itself, not its arguments: `Option<String>` is no
+            // `String`.
+            let (base, type_args) = split_type_args(move_type);
+            let inner = type_args.map(move_type_to_rust);
+            match (base, inner) {
+                ("vector", Some(inner)) => quote! { Vec<#inner> },
+                (_, Some(inner)) if base.ends_with("::option::Option") => {
+                    quote! { Option<#inner> }
                 }
+                _ if base.ends_with("::string::String") => quote! { String },
+                (_, Some(_)) if base.ends_with("::object::Object") => {
+                    quote! { ::aptos_sdk::types::AccountAddress }
+                }
+                _ => quote! { serde_json::Value },
             }
-            quote! { serde_json::Value }
         }
-        t if t.contains("::object::Object<") => quote! { ::aptos_sdk::types::AccountAddress },
-        _ => quote! { serde_json::Value },
     }
 }
 

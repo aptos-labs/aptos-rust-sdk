@@ -130,6 +130,7 @@ dependencies = [
  "syn 3.0.10",
  "tokio",
  "trybuild",
+ "wiremock",
 ]
 
 [[package]]
