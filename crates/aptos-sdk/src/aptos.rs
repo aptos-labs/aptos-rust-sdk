@@ -1409,8 +1409,9 @@ fn zero_any_signature_for_pubkey(any_public_key_bcs: &[u8]) -> Option<Vec<u8>> {
     zero_any_signature_for_variant(variant)
 }
 
-/// BCS byte length of the zero `AnySignature` placeholder emitted by
-/// [`zero_any_signature_for_variant`] for the given `AnyPublicKey` variant tag.
+/// BCS byte length of an `AnySignature` for the given `AnyPublicKey` variant tag,
+/// used to pick the same signers as `MultiKeyAccount`. For secp256r1 (2) this is a
+/// lower bound, as it is there.
 fn zero_any_signature_len(variant: u8) -> Option<usize> {
     match variant {
         0..=2 => Some(1 + 1 + 64),
@@ -1422,16 +1423,15 @@ fn zero_any_signature_len(variant: u8) -> Option<usize> {
 
 /// Builds a BCS-encoded zero `AnySignature` for the given variant tag.
 fn zero_any_signature_for_variant(variant: u8) -> Option<Vec<u8>> {
-    // For all SDK-supported variants, the inner signature payload is 64
-    // bytes (Ed25519, Secp256k1Ecdsa, and -- in the SDK's representation
-    // -- the Secp256r1 raw signature carried inside the WebAuthn envelope).
-    // Variant 2 on-chain is WebAuthn, but for *simulation* the inner
-    // PartialAuthenticatorAssertionResponse is allowed to be all zeros: the
-    // simulator never actually verifies the signature, and a 64-byte zero
-    // payload with the variant tag and length prefix has the same shape as
-    // the live signature.
     match variant {
-        0..=2 => {
+        // A secp256r1 key pairs with AnySignature::WebAuthn, a struct the node
+        // has to be able to parse. Only its signature is zero.
+        2 => {
+            let mut out = vec![2];
+            out.extend(crate::crypto::webauthn::placeholder_assertion());
+            Some(out)
+        }
+        0..=1 => {
             let mut out = Vec::with_capacity(1 + 1 + 64);
             out.push(variant);
             out.push(64);
@@ -2562,6 +2562,33 @@ mod tests {
     // Gated on `slh-dsa-sha2-128s` only (not `ed25519`): this is the test
     // that proves simulation works in an SLH-only build
     // (`--no-default-features --features slh-dsa-sha2-128s`).
+    #[cfg(feature = "secp256r1")]
+    #[test]
+    fn test_secp256r1_simulation_placeholder_is_decodable() {
+        use crate::account::{AnyPrivateKey, MultiKeyAccount, WebAuthnAccount};
+        use crate::crypto::Secp256r1PrivateKey;
+        use crate::transaction::TransactionAuthenticator;
+
+        let key = Secp256r1PrivateKey::from_bytes(&[3u8; 32]).unwrap();
+        let single = WebAuthnAccount::from_private_key(key.clone());
+        let multi = MultiKeyAccount::new(vec![AnyPrivateKey::secp256r1(key)], 1).unwrap();
+        for auth in [
+            build_zero_signed_authenticator(&single).unwrap(),
+            build_zero_signed_authenticator(&multi).unwrap(),
+        ] {
+            let bytes = aptos_bcs::to_bytes(&auth).unwrap();
+            let decoded: TransactionAuthenticator = aptos_bcs::from_bytes(&bytes).unwrap();
+            assert_eq!(aptos_bcs::to_bytes(&decoded).unwrap(), bytes);
+        }
+
+        // WebAuthn(2) || Secp256r1Ecdsa(0) || 64 zero bytes || two zeroed blobs.
+        let zero = zero_any_signature_for_variant(2).unwrap();
+        assert_eq!(&zero[..3], &[2, 0, 64]);
+        assert_eq!(zero[3 + 64], 37);
+        assert_eq!(&zero[3 + 64 + 1 + 37..][..2], &[0x8D, 0x01]); // ULEB128(141)
+        assert_eq!(zero.len(), 3 + 64 + 1 + 37 + 2 + 141);
+    }
+
     #[cfg(feature = "slh-dsa-sha2-128s")]
     #[tokio::test]
     async fn test_simulate_with_slh_dsa_account_includes_signature_placeholder() {

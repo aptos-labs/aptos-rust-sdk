@@ -47,6 +47,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Private keys in AIP-80 format, e.g. `ed25519-priv-0x...`, are accepted by
   `from_hex` of every private key type and by `from_private_key_hex` of every
   account type. A key with the prefix of another type is rejected.
+- **Breaking:** `MultiKeySignature::new` rejects a bare 64-byte secp256r1
+  signature, and transaction and multi-key verification no longer accept one.
+  The chain only accepts secp256r1 signatures inside a `WebAuthn` assertion.
+  `AnyPublicKey::verify` still accepts both, for off-chain use.
 
 ### Fixed
 - `AptosConfig::with_api_key` had no effect: requests were sent without the key
@@ -75,6 +79,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Signed integer type tags were encoded one index too low, so a transaction or
   view call with type argument `i64` was executed with `i32`, and `i8` was read as
   a function type. `i8` to `i256` are now variants 12 to 17, as on mainnet.
+- `MultiKeyAccount` with a secp256r1 key now signs with a `WebAuthn` assertion.
+  It produced a bare signature, which the chain cannot decode, so every
+  transaction signed with such a key was rejected.
+- `WebAuthn` signatures can be verified: `SignedTransaction::verify_signature`
+  always failed for transactions signed by a `WebAuthnAccount`.
+- `MultiKeySignature::from_bytes` decodes `WebAuthn` signatures, and simulating
+  a transaction from a secp256r1 signer sends a decodable placeholder.
 
 ### Security
 - Error responses from the indexer are read with a size limit. They were missed

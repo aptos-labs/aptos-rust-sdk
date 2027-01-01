@@ -4,6 +4,7 @@
 //! Unlike `MultiEd25519`, each key can be a different signature scheme
 //! (Ed25519, Secp256k1, Secp256r1, etc.).
 
+use crate::crypto::webauthn::Assertion;
 use crate::error::{AptosError, AptosResult};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -271,6 +272,10 @@ impl AnyPublicKey {
     /// - The signature bytes are invalid for the variant
     /// - Signature verification fails
     /// - Verification is not supported for the variant
+    ///
+    /// For Secp256r1 keys both a `WebAuthn` signature and a bare 64-byte signature
+    /// are accepted. Only the former is valid in a transaction; the transaction and
+    /// multi-key verification methods reject the latter.
     #[allow(unused_variables)]
     pub fn verify(&self, message: &[u8], signature: &AnySignature) -> AptosResult<()> {
         // `AnyPublicKey` and `AnySignature` are different on-chain enums, so
@@ -304,6 +309,13 @@ impl AnyPublicKey {
             AnyPublicKeyVariant::Secp256r1 => {
                 // Public key can be either compressed (33 bytes) or uncompressed (65 bytes)
                 let pk = crate::crypto::Secp256r1PublicKey::from_bytes(&self.bytes)?;
+                if !signature.is_bare_secp256r1() {
+                    return crate::crypto::webauthn::verify_assertion(
+                        &pk,
+                        message,
+                        &signature.bytes,
+                    );
+                }
                 let sig = crate::crypto::Secp256r1Signature::from_bytes(&signature.bytes)?;
                 pk.verify(message, &sig)
             }
@@ -383,7 +395,11 @@ impl AnySignature {
         }
     }
 
-    /// Creates a Secp256r1 signature.
+    /// Creates a bare Secp256r1 signature, for off-chain use only.
+    ///
+    /// The chain only accepts secp256r1 signatures wrapped in a `WebAuthn` assertion,
+    /// as created by [`WebAuthnAccount`](crate::account::WebAuthnAccount) and by
+    /// [`MultiKeyAccount`](crate::account::MultiKeyAccount).
     #[cfg(feature = "secp256r1")]
     pub fn secp256r1(signature: &crate::crypto::Secp256r1Signature) -> Self {
         Self {
@@ -410,6 +426,12 @@ impl AnySignature {
         }
     }
 
+    /// Whether this is a bare 64-byte secp256r1 signature, which has no valid
+    /// encoding on chain, as opposed to a `WebAuthn` assertion.
+    pub(crate) fn is_bare_secp256r1(&self) -> bool {
+        self.variant == AnySignatureVariant::Secp256r1 && self.bytes.len() == 64
+    }
+
     /// Serializes to BCS `AnySignature` bytes.
     ///
     /// Most variants use `variant_byte` || `ULEB128(len)` || `payload`.
@@ -421,7 +443,7 @@ impl AnySignature {
     /// For that shape we serialize as `0x02 || payload` to match the chain and
     /// [`crate::account::WebAuthnAccount`].
     pub fn to_bcs_bytes(&self) -> Vec<u8> {
-        if self.variant == AnySignatureVariant::Secp256r1 && self.bytes.len() != 64 {
+        if self.variant == AnySignatureVariant::Secp256r1 && !self.is_bare_secp256r1() {
             let mut result = Vec::with_capacity(1 + self.bytes.len());
             result.push(self.variant.as_byte());
             result.extend_from_slice(&self.bytes);
@@ -513,7 +535,7 @@ pub(crate) fn uleb128_encode(mut value: usize) -> Vec<u8> {
 /// multi-byte encoding may not end in a `0x00` byte (`[0x80, 0x00]` for 0 is
 /// rejected). Returns `None` for unterminated, overflowing, or non-canonical
 /// input.
-fn uleb128_decode(bytes: &[u8]) -> Option<(usize, usize)> {
+pub(crate) fn uleb128_decode(bytes: &[u8]) -> Option<(usize, usize)> {
     let mut result: u64 = 0;
     // A u32 needs at most 5 ULEB128 bytes.
     for (i, &byte) in bytes.iter().take(5).enumerate() {
@@ -844,6 +866,7 @@ impl MultiKeySignature {
     /// - More than 32 signatures are provided
     /// - A signer index is out of bounds (>= 32)
     /// - Duplicate signer indices are present
+    /// - A secp256r1 signature is not wrapped in a `WebAuthn` assertion
     pub fn new(mut signatures: Vec<(u8, AnySignature)>) -> AptosResult<Self> {
         if signatures.is_empty() {
             return Err(AptosError::InvalidSignature(
@@ -865,7 +888,13 @@ impl MultiKeySignature {
         let mut bitmap = [0u8; 4];
         let mut last_index: Option<u8> = None;
 
-        for (index, _) in &signatures {
+        for (index, signature) in &signatures {
+            if signature.is_bare_secp256r1() {
+                return Err(AptosError::InvalidSignature(format!(
+                    "secp256r1 signature at index {index} must be a WebAuthn assertion, \
+                     not a bare ECDSA signature"
+                )));
+            }
             if *index as usize >= MAX_NUM_OF_KEYS {
                 return Err(AptosError::InvalidSignature(format!(
                     "signer index {} out of bounds (max {})",
@@ -942,10 +971,14 @@ impl MultiKeySignature {
                 .signatures
                 .iter()
                 .map(|(index, sig)| {
-                    (
-                        *index,
-                        AnySignature::new(sig.variant, vec![0u8; sig.bytes.len()]),
-                    )
+                    // A WebAuthn assertion has an inner structure to preserve.
+                    let bytes = match Assertion::parse_prefix(&sig.bytes) {
+                        Some((assertion, _)) if sig.variant == AnySignatureVariant::Secp256r1 => {
+                            assertion.encode_zeroed()
+                        }
+                        _ => vec![0u8; sig.bytes.len()],
+                    };
+                    (*index, AnySignature::new(sig.variant, bytes))
                 })
                 .collect(),
             bitmap: self.bitmap,
@@ -1059,6 +1092,20 @@ impl MultiKeySignature {
 
             let variant = AnySignatureVariant::from_byte(bytes[offset])?;
             offset += 1;
+
+            if variant == AnySignatureVariant::Secp256r1 {
+                let (_, len) = Assertion::parse_prefix(&bytes[offset..]).ok_or_else(|| {
+                    AptosError::InvalidSignature(
+                        "MultiKeySignature bytes too short or malformed: invalid WebAuthn signature".into(),
+                    )
+                })?;
+                parsed.push(AnySignature::new(
+                    variant,
+                    bytes[offset..offset + len].to_vec(),
+                ));
+                offset += len;
+                continue;
+            }
 
             let (len, len_bytes) = uleb128_decode(&bytes[offset..]).ok_or_else(|| {
                 AptosError::InvalidSignature("invalid ULEB128 length encoding".into())

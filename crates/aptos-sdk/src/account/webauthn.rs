@@ -57,7 +57,7 @@
 //! ```
 
 use crate::account::account::{Account, AuthenticationKey};
-use crate::crypto::multi_key::uleb128_encode;
+use crate::crypto::webauthn::{AUTHENTICATOR_DATA_LENGTH, Assertion, base64url_no_pad};
 use crate::crypto::{
     SINGLE_KEY_SCHEME, Secp256r1PrivateKey, Secp256r1PublicKey, derive_authentication_key,
     sha2_256, sha3_256,
@@ -79,19 +79,11 @@ pub const DEFAULT_WEBAUTHN_ORIGIN: &str = "https://aptos-rust-sdk.local";
 /// On-chain BCS variant tag for `AnySignature::WebAuthn`.
 const ANY_SIGNATURE_WEBAUTHN_TAG: u8 = 0x02;
 
-/// On-chain BCS variant tag for `AssertionSignature::Secp256r1Ecdsa` (the
-/// only variant currently defined). Used inside
-/// `PartialAuthenticatorAssertionResponse.signature`.
-const ASSERTION_SIGNATURE_SECP256R1_TAG: u8 = 0x00;
-
 /// WebAuthn `AuthenticatorData` flags byte (UP | UV = User Present and
 /// User Verified). The chain does not enforce a specific flag combination,
 /// so we always assert both, since our software-only signer "presents the
 /// user" by definition every time `sign` is called.
 const AUTHENTICATOR_DATA_FLAGS: u8 = 0x05;
-
-/// Length of an Aptos secp256r1 signature in bytes (`r || s`).
-const SECP256R1_SIGNATURE_LENGTH: usize = 64;
 
 /// A WebAuthn / Passkey-style account.
 ///
@@ -172,10 +164,46 @@ impl WebAuthnAccount {
         &self.private_key
     }
 
+    /// Signs `message` and returns the BCS-encoded
+    /// `PartialAuthenticatorAssertionResponse`, the payload of
+    /// `AnySignature::WebAuthn`.
+    pub(crate) fn sign_assertion(&self, message: &[u8]) -> Vec<u8> {
+        // Step 1: challenge = SHA3-256(signing_message(raw_txn)).
+        // `message` here is `signing_message(raw_txn)`; `Aptos::build_transaction`
+        // and `sign_transaction` produce that buffer.
+        let challenge = sha3_256(message);
+        let challenge_b64 = base64url_no_pad(&challenge);
+
+        // Step 2: build the WebAuthn envelope.
+        let authenticator_data = self.build_authenticator_data();
+        let client_data_json = self.build_client_data_json(&challenge_b64);
+
+        // Step 3: verification_data = authenticator_data || SHA-256(clientDataJSON)
+        let client_data_hash = sha2_256(&client_data_json);
+        let mut verification_data =
+            Vec::with_capacity(authenticator_data.len() + client_data_hash.len());
+        verification_data.extend_from_slice(&authenticator_data);
+        verification_data.extend_from_slice(&client_data_hash);
+
+        // Step 4: sign verification_data with secp256r1. p256's Signer::sign
+        // hashes with SHA-256 internally, so the resulting signature is over
+        // SHA-256(verification_data), matching the chain's verifier
+        // (`p256::ecdsa::VerifyingKey::verify(verification_data, sig)`).
+        let signature = self.private_key.sign(&verification_data);
+
+        // Step 5: BCS-encode the PartialAuthenticatorAssertionResponse.
+        Assertion {
+            signature: &signature.to_bytes(),
+            authenticator_data: &authenticator_data,
+            client_data_json: &client_data_json,
+        }
+        .encode()
+    }
+
     /// Builds the synthetic 37-byte `authenticatorData` blob the WebAuthn
     /// envelope expects: `rpIdHash(32) || flags(1) || signCount(4 BE)`.
-    fn build_authenticator_data(&self) -> [u8; 37] {
-        let mut out = [0u8; 37];
+    fn build_authenticator_data(&self) -> [u8; AUTHENTICATOR_DATA_LENGTH] {
+        let mut out = [0u8; AUTHENTICATOR_DATA_LENGTH];
         out[..32].copy_from_slice(&self.rp_id_hash);
         out[32] = AUTHENTICATOR_DATA_FLAGS;
         // signCount = 0 in big-endian. The chain doesn't track counters so a
@@ -238,62 +266,14 @@ impl Account for WebAuthnAccount {
     }
 
     fn sign(&self, message: &[u8]) -> AptosResult<Vec<u8>> {
-        // Step 1: challenge = SHA3-256(signing_message(raw_txn)).
-        // `message` here is `signing_message(raw_txn)`; `Aptos::build_transaction`
-        // and `sign_transaction` produce that buffer.
-        let challenge = sha3_256(message);
-        let challenge_b64 = base64url_no_pad(&challenge);
-
-        // Step 2: build the WebAuthn envelope.
-        let authenticator_data = self.build_authenticator_data();
-        let client_data_json = self.build_client_data_json(&challenge_b64);
-
-        // Step 3: verification_data = authenticator_data || SHA-256(clientDataJSON)
-        let client_data_hash = sha2_256(&client_data_json);
-        let mut verification_data =
-            Vec::with_capacity(authenticator_data.len() + client_data_hash.len());
-        verification_data.extend_from_slice(&authenticator_data);
-        verification_data.extend_from_slice(&client_data_hash);
-
-        // Step 4: sign verification_data with secp256r1. p256's Signer::sign
-        // hashes with SHA-256 internally, so the resulting signature is over
-        // SHA-256(verification_data), matching the chain's verifier
-        // (`p256::ecdsa::VerifyingKey::verify(verification_data, sig)`).
-        let signature = self.private_key.sign(&verification_data);
-        let sig_bytes = signature.to_bytes();
-        debug_assert_eq!(sig_bytes.len(), SECP256R1_SIGNATURE_LENGTH);
-
-        // Step 5: BCS-encode the PartialAuthenticatorAssertionResponse.
-        //
-        //   variant tag = 0x00 (AssertionSignature::Secp256r1Ecdsa)
-        //   secp256r1_ecdsa::Signature BCS = ULEB128(64) || 64 sig bytes
-        //   authenticator_data Vec<u8> = ULEB128(37) || 37 bytes
-        //   client_data_json Vec<u8>  = ULEB128(len) || bytes
-        let mut paar = Vec::with_capacity(
-            1 + 1
-                + SECP256R1_SIGNATURE_LENGTH
-                + 1
-                + authenticator_data.len()
-                + 2
-                + client_data_json.len(),
-        );
-        paar.push(ASSERTION_SIGNATURE_SECP256R1_TAG);
-        paar.extend(uleb128_encode(SECP256R1_SIGNATURE_LENGTH));
-        paar.extend_from_slice(&sig_bytes);
-        paar.extend(uleb128_encode(authenticator_data.len()));
-        paar.extend_from_slice(&authenticator_data);
-        paar.extend(uleb128_encode(client_data_json.len()));
-        paar.extend_from_slice(&client_data_json);
-
-        // Step 6: wrap as AnySignature::WebAuthn (variant tag 2 in the on-chain
+        // Wrap as AnySignature::WebAuthn (variant tag 2 in the on-chain
         // AnySignature enum). The on-chain layout is
         //   `AnySignature::WebAuthn { signature: PartialAuthenticatorAssertionResponse }`
         // which BCS-serializes as `variant_tag(1) || BCS(PAAR fields inlined)`.
         // PartialAuthenticatorAssertionResponse is a *struct*, so its fields
         // appear directly after the variant tag with no outer length prefix.
-        let mut out = Vec::with_capacity(1 + paar.len());
-        out.push(ANY_SIGNATURE_WEBAUTHN_TAG);
-        out.extend_from_slice(&paar);
+        let mut out = vec![ANY_SIGNATURE_WEBAUTHN_TAG];
+        out.extend(self.sign_assertion(message));
         Ok(out)
     }
 
@@ -324,60 +304,10 @@ impl fmt::Debug for WebAuthnAccount {
     }
 }
 
-/// Base64url (RFC 4648 §5) without padding. Pure ASCII output.
-fn base64url_no_pad(input: &[u8]) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i + 3 <= input.len() {
-        let b0 = input[i];
-        let b1 = input[i + 1];
-        let b2 = input[i + 2];
-        out.push(ALPHABET[(b0 >> 2) as usize] as char);
-        out.push(ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        out.push(ALPHABET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
-        out.push(ALPHABET[(b2 & 0x3f) as usize] as char);
-        i += 3;
-    }
-    match input.len() - i {
-        1 => {
-            let b0 = input[i];
-            out.push(ALPHABET[(b0 >> 2) as usize] as char);
-            out.push(ALPHABET[((b0 & 0x03) << 4) as usize] as char);
-        }
-        2 => {
-            let b0 = input[i];
-            let b1 = input[i + 1];
-            out.push(ALPHABET[(b0 >> 2) as usize] as char);
-            out.push(ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-            out.push(ALPHABET[((b1 & 0x0f) << 2) as usize] as char);
-        }
-        _ => {}
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::account::Account;
-
-    #[test]
-    fn test_base64url_known_values() {
-        // RFC 4648 examples (no padding) plus the "f" sequence.
-        assert_eq!(base64url_no_pad(b""), "");
-        assert_eq!(base64url_no_pad(b"f"), "Zg");
-        assert_eq!(base64url_no_pad(b"fo"), "Zm8");
-        assert_eq!(base64url_no_pad(b"foo"), "Zm9v");
-        assert_eq!(base64url_no_pad(b"foob"), "Zm9vYg");
-        assert_eq!(base64url_no_pad(b"fooba"), "Zm9vYmE");
-        assert_eq!(base64url_no_pad(b"foobar"), "Zm9vYmFy");
-        // Distinguishing - and _ from + and / (base64 vs base64url).
-        // 0xFB is `1111_1011`, with one byte of input we get the high-6
-        // bits `111110 = 62` (the 63rd alphabet char => '-' in url-safe).
-        let one_byte_fb = base64url_no_pad(&[0xFBu8]);
-        assert!(one_byte_fb.starts_with('-'));
-    }
 
     #[test]
     fn test_webauthn_account_generate_deterministic_address() {
@@ -583,5 +513,31 @@ mod tests {
             shift += 7;
         }
         (value, i)
+    }
+
+    #[test]
+    fn test_signed_transaction_verifies() {
+        use crate::transaction::{EntryFunction, SignedTransaction, TransactionBuilder};
+
+        let account = WebAuthnAccount::generate();
+        let signed = TransactionBuilder::new()
+            .sender(account.address())
+            .sequence_number(0)
+            .payload(
+                EntryFunction::apt_transfer(AccountAddress::ONE, 1)
+                    .unwrap()
+                    .into(),
+            )
+            .chain_id(crate::types::ChainId::testnet())
+            .expiration_timestamp_secs(1)
+            .build_and_sign(&account)
+            .unwrap();
+        signed.verify_signature().unwrap();
+
+        let mut decoded: SignedTransaction =
+            aptos_bcs::from_bytes(&signed.to_bcs().unwrap()).unwrap();
+        decoded.verify_signature().unwrap();
+        decoded.raw_txn.sequence_number = 1;
+        assert!(decoded.verify_signature().is_err());
     }
 }

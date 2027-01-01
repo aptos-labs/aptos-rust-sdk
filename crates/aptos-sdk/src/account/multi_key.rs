@@ -48,7 +48,7 @@ fn min_signed_transaction_len(public_key_len: usize, signature_len: usize) -> us
 }
 
 /// Lower bound on the BCS size of an `AnySignature` for the given public-key
-/// variant. Exact for Ed25519, Secp256k1, bare Secp256r1, ML-DSA-44, and
+/// variant. Exact for Ed25519, Secp256k1, ML-DSA-44, and
 /// SLH-DSA-SHA2-128s; conservative lower bound for variable-size variants
 /// (WebAuthn PAAR >= 66 bytes, Keyless >= 1 byte for the variant tag).
 fn any_signature_bcs_len(variant: AnyPublicKeyVariant) -> usize {
@@ -151,6 +151,9 @@ impl AnyPrivateKey {
     }
 
     /// Signs a message.
+    ///
+    /// Secp256r1 keys produce a `WebAuthn` assertion, the only form the chain
+    /// accepts, as [`WebAuthnAccount`](super::WebAuthnAccount) does.
     #[allow(unreachable_code, unused_variables)]
     pub fn sign(&self, message: &[u8]) -> AnySignature {
         match self {
@@ -159,7 +162,10 @@ impl AnyPrivateKey {
             #[cfg(feature = "secp256k1")]
             Self::Secp256k1(key) => AnySignature::secp256k1(&key.sign(message)),
             #[cfg(feature = "secp256r1")]
-            Self::Secp256r1(key) => AnySignature::secp256r1(&key.sign(message)),
+            Self::Secp256r1(key) => AnySignature::new(
+                crate::crypto::AnySignatureVariant::Secp256r1,
+                super::WebAuthnAccount::from_private_key(key.clone()).sign_assertion(message),
+            ),
             #[cfg(feature = "slh-dsa-sha2-128s")]
             Self::SlhDsaSha2128s(key) => AnySignature::slh_dsa_sha2_128s(&key.sign(message)),
             #[cfg(feature = "ml-dsa-44")]
@@ -1476,5 +1482,121 @@ mod tests {
         assert!(account.verify(message, &signature).is_ok());
         let bytes = Account::sign(&account, message).unwrap();
         assert_eq!(bytes, signature.to_bytes());
+    }
+
+    /// A 2-of-2 account over a secp256r1 and an Ed25519 key, and a transaction
+    /// signed by it.
+    #[cfg(all(feature = "ed25519", feature = "secp256r1"))]
+    fn sign_with_secp256r1_member() -> (MultiKeyAccount, crate::transaction::SignedTransaction) {
+        use crate::crypto::{Ed25519PrivateKey, Secp256r1PrivateKey};
+        use crate::transaction::{EntryFunction, TransactionBuilder};
+
+        let account = MultiKeyAccount::new(
+            vec![
+                AnyPrivateKey::secp256r1(Secp256r1PrivateKey::from_bytes(&[3u8; 32]).unwrap()),
+                AnyPrivateKey::ed25519(Ed25519PrivateKey::from_bytes(&[4u8; 32]).unwrap()),
+            ],
+            2,
+        )
+        .unwrap();
+        let signed = TransactionBuilder::new()
+            .sender(account.address())
+            .sequence_number(0)
+            .payload(
+                EntryFunction::apt_transfer(AccountAddress::ONE, 1)
+                    .unwrap()
+                    .into(),
+            )
+            .chain_id(crate::types::ChainId::testnet())
+            .expiration_timestamp_secs(1)
+            .build_and_sign(&account)
+            .unwrap();
+        (account, signed)
+    }
+
+    /// Pins the layout of a multi-key signature with a secp256r1 member: a
+    /// `WebAuthn` assertion, whose struct has no length prefix of its own.
+    #[test]
+    #[cfg(all(feature = "ed25519", feature = "secp256r1"))]
+    fn test_secp256r1_member_signature_layout() {
+        let (account, _) = sign_with_secp256r1_member();
+        let message = b"message";
+        let bytes = account.sign(message).unwrap();
+
+        let challenge =
+            crate::crypto::webauthn::base64url_no_pad(&crate::crypto::sha3_256(message));
+        let mut offset = 0;
+        let mut expect = |expected: &[u8]| {
+            assert_eq!(&bytes[offset..offset + expected.len()], expected);
+            offset += expected.len();
+        };
+        expect(&[2]); // number of signatures
+        expect(&[2, 0, 64]); // WebAuthn, Secp256r1Ecdsa, signature length
+        let assertion = crate::account::WebAuthnAccount::from_private_key(
+            crate::crypto::Secp256r1PrivateKey::from_bytes(&[3u8; 32]).unwrap(),
+        )
+        .sign_assertion(message);
+        expect(&assertion[2..66]);
+        expect(&[37]);
+        expect(&assertion[67..104]);
+        // The clientDataJSON: two-byte ULEB128 length, then the text.
+        expect(&assertion[104..]);
+        assert!(assertion[106..].starts_with(
+            format!(r#"{{"type":"webauthn.get","challenge":"{challenge}""#).as_bytes()
+        ));
+        expect(&[0, 64]); // Ed25519, signature length
+        let ed25519 = crate::crypto::Ed25519PrivateKey::from_bytes(&[4u8; 32])
+            .unwrap()
+            .sign(message);
+        expect(&ed25519.to_bytes());
+        expect(&[1, 0b1100_0000]); // bitmap
+        assert_eq!(offset, bytes.len());
+    }
+
+    #[test]
+    #[cfg(all(feature = "ed25519", feature = "secp256r1"))]
+    fn test_secp256r1_member_signs_verifiable_transactions() {
+        use crate::transaction::SignedTransaction;
+
+        let (account, signed) = sign_with_secp256r1_member();
+        signed.verify_signature().unwrap();
+
+        let decoded: SignedTransaction = aptos_bcs::from_bytes(&signed.to_bcs().unwrap()).unwrap();
+        decoded.verify_signature().unwrap();
+
+        let signature = account.sign(b"message").unwrap();
+        let parsed = MultiKeySignature::from_bytes(&signature).unwrap();
+        assert_eq!(parsed.to_bytes(), signature);
+        account.verify(b"message", &parsed).unwrap();
+        assert!(account.verify(b"other", &parsed).is_err());
+    }
+
+    #[test]
+    #[cfg(all(feature = "ed25519", feature = "secp256r1"))]
+    fn test_secp256r1_member_signature_stays_decodable_for_simulation() {
+        use crate::transaction::SignedTransaction;
+
+        let (_, signed) = sign_with_secp256r1_member();
+        let simulated = signed.for_simulate_endpoint();
+        let bytes = simulated.to_bcs().unwrap();
+        // Only signatures were zeroed, so the size is that of the real transaction.
+        assert_eq!(bytes.len(), signed.to_bcs().unwrap().len());
+        let decoded: SignedTransaction = aptos_bcs::from_bytes(&bytes).unwrap();
+        assert!(decoded.verify_signature().is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "secp256r1")]
+    fn test_bare_secp256r1_member_signature_is_rejected() {
+        let key = crate::crypto::Secp256r1PrivateKey::from_bytes(&[3u8; 32]).unwrap();
+        let bare = AnySignature::secp256r1(&key.sign(b"message"));
+        let err = MultiKeySignature::new(vec![(0, bare)]).unwrap_err();
+        assert!(err.to_string().contains("WebAuthn"), "{err}");
+
+        // The layout earlier versions sent, with a length instead of an assertion.
+        let mut bytes = vec![1, 2, 64];
+        bytes.extend([7u8; 64]);
+        bytes.extend([1, 0b1000_0000]);
+        assert!(MultiKeySignature::from_bytes(&bytes).is_err());
     }
 }

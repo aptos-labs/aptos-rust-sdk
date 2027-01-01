@@ -1068,6 +1068,12 @@ impl AccountAuthenticator {
             } => {
                 let pk = crate::crypto::AnyPublicKey::from_bcs_bytes(public_key)?;
                 let sig = crate::crypto::AnySignature::from_bcs_bytes(signature)?;
+                if sig.is_bare_secp256r1() {
+                    return Err(crate::error::AptosError::InvalidSignature(
+                        "the chain only accepts secp256r1 signatures in a WebAuthn assertion"
+                            .into(),
+                    ));
+                }
                 pk.verify(message, &sig)
             }
             Self::MultiKey {
