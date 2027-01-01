@@ -12,18 +12,11 @@ use url::Url;
 /// Maximum faucet response size: 1 MB (faucet responses are typically tiny).
 const MAX_FAUCET_RESPONSE_SIZE: usize = 1024 * 1024;
 
-/// Maximum faucet error-response body size: 8 KB.
-///
-/// Error bodies are only surfaced in diagnostics, so a small bound is
-/// sufficient and prevents a malicious/misbehaving faucet from exhausting
-/// memory via an unbounded error body (matching the fullnode client's
-/// `MAX_ERROR_BODY_SIZE`).
-const MAX_FAUCET_ERROR_BODY_SIZE: usize = 8 * 1024;
-
 /// Client for the Aptos faucet service.
 ///
-/// The faucet is only available on devnet and testnet. Requests are
-/// automatically retried with exponential backoff for transient failures.
+/// The faucet is only available on devnet and testnet. Requests are retried
+/// with exponential backoff when they cannot have been acted on (see
+/// [`fund`](Self::fund)).
 ///
 /// # Example
 ///
@@ -79,27 +72,13 @@ impl FaucetClient {
     /// Returns an error if the faucet URL is not configured in the config, or if the HTTP client
     /// fails to build (e.g., invalid TLS configuration).
     pub fn new(config: &AptosConfig) -> AptosResult<Self> {
-        #[cfg(not(target_arch = "wasm32"))]
-        crate::rustls_provider::install_default();
-
         let faucet_url = config
             .faucet_url()
             .cloned()
             .ok_or_else(|| AptosError::Config("faucet URL not configured".into()))?;
 
-        let pool = config.pool_config();
-
-        let mut builder = Client::builder()
-            .timeout(config.timeout)
-            .pool_max_idle_per_host(pool.max_idle_per_host.unwrap_or(usize::MAX))
-            .pool_idle_timeout(pool.idle_timeout)
-            .tcp_nodelay(pool.tcp_nodelay);
-
-        if let Some(keepalive) = pool.tcp_keepalive {
-            builder = builder.tcp_keepalive(keepalive);
-        }
-
-        let client = builder.build().map_err(AptosError::Http)?;
+        // No API key: the faucet does not accept fullnode API keys.
+        let client = crate::config::build_http_client(config.timeout, config.pool_config(), None)?;
 
         let retry_config = Arc::new(config.retry_config().clone());
 
@@ -110,16 +89,21 @@ impl FaucetClient {
         })
     }
 
-    /// Creates a faucet client with a custom URL.
+    /// Creates a faucet client with a custom URL and the default request
+    /// timeout (30 seconds).
     ///
     /// # Errors
     ///
-    /// Returns an error if the URL cannot be parsed.
+    /// Returns an error if the URL cannot be parsed or the HTTP client fails to build.
     pub fn with_url(url: &str) -> AptosResult<Self> {
         let faucet_url = Url::parse(url)?;
         // SECURITY: Validate URL scheme to prevent SSRF via dangerous protocols
         crate::config::validate_url_scheme(&faucet_url)?;
-        let client = Client::new();
+        let client = crate::config::build_http_client(
+            crate::config::DEFAULT_HTTP_TIMEOUT,
+            &crate::config::PoolConfig::default(),
+            None,
+        )?;
         Ok(Self {
             faucet_url,
             client,
@@ -138,6 +122,11 @@ impl FaucetClient {
     ///
     /// The transaction hashes of the funding transactions.
     ///
+    /// Minting is not idempotent, so a request is only retried when the faucet
+    /// cannot have acted on it: when it was rate limited (429) or when the
+    /// connection could not be established. After a timeout or a 5xx response,
+    /// check the balance before calling this again.
+    ///
     /// # Errors
     ///
     /// Returns an error if the URL cannot be built, the HTTP request fails, the API returns
@@ -148,42 +137,28 @@ impl FaucetClient {
         let client = self.client.clone();
         let retry_config = self.retry_config.clone();
 
+        let operation = || {
+            let client = client.clone();
+            let url = url.clone();
+            async move {
+                let response = client.post(url).send().await?;
+
+                if response.status().is_success() {
+                    // SECURITY: Stream body with size limit to prevent OOM
+                    // from malicious responses (including chunked encoding).
+                    let bytes =
+                        crate::config::read_response_bounded(response, MAX_FAUCET_RESPONSE_SIZE)
+                            .await?;
+                    let faucet_response: FaucetResponse = serde_json::from_slice(&bytes)?;
+                    Ok(faucet_response.into_hashes())
+                } else {
+                    Err(super::plain_error_from_response(response).await)
+                }
+            }
+        };
         let executor = RetryExecutor::from_shared(retry_config);
         executor
-            .execute(|| {
-                let client = client.clone();
-                let url = url.clone();
-                async move {
-                    let response = client.post(url).send().await?;
-
-                    if response.status().is_success() {
-                        // SECURITY: Stream body with size limit to prevent OOM
-                        // from malicious responses (including chunked encoding).
-                        let bytes = crate::config::read_response_bounded(
-                            response,
-                            MAX_FAUCET_RESPONSE_SIZE,
-                        )
-                        .await?;
-                        let faucet_response: FaucetResponse = serde_json::from_slice(&bytes)?;
-                        Ok(faucet_response.into_hashes())
-                    } else {
-                        let status = response.status();
-                        // SECURITY: Bound the error-response body read the same
-                        // way the success path is bounded, so a misbehaving
-                        // faucet cannot exhaust memory via an unbounded error
-                        // body. Fall back to an empty string if the (bounded)
-                        // read fails or is oversized.
-                        let body = crate::config::read_response_bounded(
-                            response,
-                            MAX_FAUCET_ERROR_BODY_SIZE,
-                        )
-                        .await
-                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                        .unwrap_or_default();
-                        Err(AptosError::api(status.as_u16(), body))
-                    }
-                }
-            })
+            .execute_with_predicate(operation, is_safe_to_retry_mint)
             .await
     }
 
@@ -216,6 +191,16 @@ impl FaucetClient {
     fn build_url(&self, path: &str) -> AptosResult<Url> {
         let base = self.faucet_url.as_str().trim_end_matches('/');
         Url::parse(&format!("{base}/{path}")).map_err(AptosError::Url)
+    }
+}
+
+/// Whether a failed mint request is known not to have minted anything.
+fn is_safe_to_retry_mint(error: &AptosError) -> bool {
+    match error {
+        AptosError::RateLimited { .. } => true,
+        #[cfg(not(target_arch = "wasm32"))]
+        AptosError::Http(e) => e.is_connect(),
+        _ => false,
     }
 }
 
@@ -332,6 +317,73 @@ mod tests {
         assert!(result.is_err());
     }
 
+    fn fast_retry_client(server: &MockServer) -> FaucetClient {
+        let config = AptosConfig::custom(&server.uri())
+            .unwrap()
+            .with_faucet_url(&server.uri())
+            .unwrap()
+            .with_api_key("fullnode-key")
+            .with_retry(
+                RetryConfig::builder()
+                    .max_retries(3)
+                    .initial_delay_ms(1)
+                    .build(),
+            );
+        FaucetClient::new(&config).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_mint_is_not_retried_after_server_error() {
+        // The faucet may have minted before answering 500; retrying could fund twice.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = fast_retry_client(&server)
+            .fund(AccountAddress::ONE, 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AptosError::Api {
+                status_code: 500,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_rate_limited_mint_is_retried_after_the_requested_delay() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "1"))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!(["0xabc"])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let start = std::time::Instant::now();
+        let hashes = fast_retry_client(&server)
+            .fund(AccountAddress::ONE, 1)
+            .await
+            .unwrap();
+        assert_eq!(hashes, ["0xabc"]);
+        assert!(start.elapsed() >= std::time::Duration::from_secs(1));
+
+        // The fullnode API key is not a faucet credential.
+        for request in server.received_requests().await.unwrap() {
+            assert!(!request.headers.contains_key("authorization"));
+        }
+    }
+
     #[tokio::test]
     async fn test_fund_rate_limited() {
         let server = MockServer::start().await;
@@ -358,9 +410,9 @@ mod tests {
     async fn test_fund_error_body_is_bounded() {
         let server = MockServer::start().await;
 
-        // Error body larger than MAX_FAUCET_ERROR_BODY_SIZE (8 KB). The bounded
-        // read must not buffer it all; the fund call still returns an error.
-        let huge_body = "x".repeat(MAX_FAUCET_ERROR_BODY_SIZE * 4);
+        // Error body larger than MAX_ERROR_MESSAGE_SIZE (8 KB); the fund call
+        // still returns an error.
+        let huge_body = "x".repeat(crate::config::MAX_ERROR_MESSAGE_SIZE * 4);
         Mock::given(method("POST"))
             .and(path_regex(r"^/mint$"))
             .respond_with(ResponseTemplate::new(500).set_body_string(huge_body))
@@ -372,10 +424,9 @@ mod tests {
         let result = client.fund(AccountAddress::ONE, 100_000_000).await;
 
         assert!(result.is_err());
-        // The surfaced message is bounded (oversized body falls back to empty),
-        // so the client never buffers the multi-KB error body.
+        // The surfaced message is bounded.
         if let Err(AptosError::Api { message, .. }) = result {
-            assert!(message.len() <= MAX_FAUCET_ERROR_BODY_SIZE);
+            assert!(message.len() <= crate::config::MAX_ERROR_MESSAGE_SIZE);
         }
     }
 

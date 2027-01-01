@@ -6,6 +6,7 @@
 use crate::error::{AptosError, AptosResult};
 use crate::retry::RetryConfig;
 use crate::types::ChainId;
+use std::fmt;
 use std::time::Duration;
 use url::Url;
 
@@ -71,7 +72,14 @@ pub async fn read_response_bounded(
     // This protects against chunked transfer-encoding that bypasses Content-Length.
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let mut body = Vec::with_capacity(std::cmp::min(max_size, 1024 * 1024));
+        // Size the buffer from Content-Length when the server sent one (already
+        // checked against `max_size` above), capped so that a lying header
+        // cannot force a large allocation. Otherwise let the buffer grow.
+        let capacity = response
+            .content_length()
+            .and_then(|len| usize::try_from(len).ok())
+            .map_or(0, |len| len.min(MAX_BODY_PREALLOCATION));
+        let mut body = Vec::with_capacity(capacity);
         let mut response = response;
         while let Some(chunk) = response.chunk().await? {
             if body.len().saturating_add(chunk.len()) > max_size {
@@ -109,6 +117,146 @@ pub async fn read_response_bounded(
         Ok(body)
     }
 }
+
+/// Upper bound on the buffer reserved from a `Content-Length` header alone.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_BODY_PREALLOCATION: usize = 1024 * 1024;
+
+/// How much of an error response body is read before giving up on the rest.
+///
+/// Error bodies are parsed for `message` / `error_code` / `vm_error_code`, so
+/// this has to be large enough to hold a complete JSON error with a long VM
+/// status, while still bounding what a misbehaving server can make us buffer.
+const MAX_ERROR_BODY_READ_SIZE: usize = 256 * 1024;
+
+/// Maximum length of an error message surfaced from an error response (8 KB).
+pub(crate) const MAX_ERROR_MESSAGE_SIZE: usize = 8 * 1024;
+
+/// Reads the body of an error response as text, keeping at most
+/// `MAX_ERROR_BODY_READ_SIZE` bytes and dropping the remainder.
+///
+/// Unlike [`read_response_bounded`] an oversized body is not an error: the
+/// prefix that was read is still useful for diagnostics. Transport errors while
+/// reading likewise yield whatever arrived before them.
+pub(crate) async fn read_error_body(response: reqwest::Response) -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    let body = {
+        let mut response = response;
+        let mut body = Vec::new();
+        while let Ok(Some(chunk)) = response.chunk().await {
+            let room = MAX_ERROR_BODY_READ_SIZE - body.len();
+            if chunk.len() >= room {
+                body.extend_from_slice(&chunk[..room]);
+                break;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        body
+    };
+    #[cfg(target_arch = "wasm32")]
+    let body = {
+        let mut body = response
+            .bytes()
+            .await
+            .map(|b| b.to_vec())
+            .unwrap_or_default();
+        body.truncate(MAX_ERROR_BODY_READ_SIZE);
+        body
+    };
+    String::from_utf8_lossy(&body).into_owned()
+}
+
+/// Truncates an error message to [`MAX_ERROR_MESSAGE_SIZE`] bytes.
+///
+/// # Security
+///
+/// Prevents storing extremely large error messages from malicious servers.
+pub(crate) fn truncate_error_message(message: String) -> String {
+    if message.len() <= MAX_ERROR_MESSAGE_SIZE {
+        return message;
+    }
+    // Leave room for the suffix, then find the last valid UTF-8 char boundary.
+    let mut end = MAX_ERROR_MESSAGE_SIZE - 64;
+    while end > 0 && !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}... [truncated, total: {} bytes]",
+        &message[..end],
+        message.len()
+    )
+}
+
+/// Returns the delay requested by a `Retry-After: <seconds>` header, if any.
+pub(crate) fn retry_after_secs(response: &reqwest::Response) -> Option<u64> {
+    response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+}
+
+/// Builds the `reqwest` client shared by all API clients.
+///
+/// Installs the TLS crypto provider first: `reqwest` is compiled without a
+/// default one and panics when building a client if none is installed.
+///
+/// `api_key` is sent as `Authorization: Bearer <key>` on every request.
+///
+/// # Errors
+///
+/// Returns an error if the API key is not a valid header value or if the HTTP
+/// client fails to build.
+pub(crate) fn build_http_client(
+    timeout: Duration,
+    pool: &PoolConfig,
+    api_key: Option<&str>,
+) -> AptosResult<reqwest::Client> {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::rustls_provider::install_default();
+
+    // SECURITY: TLS certificate validation is enabled by default via reqwest.
+    // The client will reject connections to servers with invalid certificates.
+    // All production Aptos endpoints use HTTPS with valid certificates.
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut builder = {
+        let mut builder = reqwest::Client::builder()
+            .timeout(timeout)
+            .pool_max_idle_per_host(pool.max_idle_per_host.unwrap_or(usize::MAX))
+            .pool_idle_timeout(pool.idle_timeout)
+            .tcp_nodelay(pool.tcp_nodelay);
+
+        if let Some(keepalive) = pool.tcp_keepalive {
+            builder = builder.tcp_keepalive(keepalive);
+        }
+        builder
+    };
+
+    // WASM `reqwest` only supports a subset of `ClientBuilder` options.
+    #[cfg(target_arch = "wasm32")]
+    let mut builder = {
+        let _ = (timeout, pool);
+        reqwest::Client::builder()
+    };
+
+    if let Some(api_key) = api_key {
+        let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {api_key}"))
+            .map_err(|_| {
+                AptosError::Config("API key contains characters not allowed in a header".into())
+            })?;
+        // SECURITY: keeps the key out of `Debug` output. `reqwest` drops the
+        // `Authorization` header when a redirect leaves the original host.
+        value.set_sensitive(true);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::AUTHORIZATION, value);
+        builder = builder.default_headers(headers);
+    }
+
+    builder.build().map_err(AptosError::Http)
+}
+
+/// Default HTTP request timeout.
+pub(crate) const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Configuration for HTTP connection pooling.
 ///
@@ -328,7 +476,7 @@ impl PoolConfigBuilder {
 ///     .with_retry(RetryConfig::aggressive())
 ///     .with_pool(PoolConfig::high_throughput());
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AptosConfig {
     /// The network to connect to
     pub(crate) network: Network,
@@ -346,6 +494,22 @@ pub struct AptosConfig {
     pub(crate) pool_config: PoolConfig,
     /// Optional API key for authenticated access
     pub(crate) api_key: Option<String>,
+}
+
+// SECURITY: written by hand so that logging a config does not print the API key.
+impl fmt::Debug for AptosConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AptosConfig")
+            .field("network", &self.network)
+            .field("fullnode_url", &self.fullnode_url)
+            .field("indexer_url", &self.indexer_url)
+            .field("faucet_url", &self.faucet_url)
+            .field("timeout", &self.timeout)
+            .field("retry_config", &self.retry_config)
+            .field("pool_config", &self.pool_config)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// Known Aptos networks.
@@ -420,7 +584,7 @@ impl AptosConfig {
                     .expect("valid indexer URL"),
             ),
             faucet_url: None, // No faucet on mainnet
-            timeout: Duration::from_secs(30),
+            timeout: DEFAULT_HTTP_TIMEOUT,
             retry_config: RetryConfig::conservative(), // More conservative for mainnet
             pool_config: PoolConfig::default(),
             api_key: None,
@@ -450,7 +614,7 @@ impl AptosConfig {
             faucet_url: Some(
                 Url::parse("https://faucet.testnet.aptoslabs.com").expect("valid faucet URL"),
             ),
-            timeout: Duration::from_secs(30),
+            timeout: DEFAULT_HTTP_TIMEOUT,
             retry_config: RetryConfig::default(),
             pool_config: PoolConfig::default(),
             api_key: None,
@@ -480,7 +644,7 @@ impl AptosConfig {
             faucet_url: Some(
                 Url::parse("https://faucet.devnet.aptoslabs.com").expect("valid faucet URL"),
             ),
-            timeout: Duration::from_secs(30),
+            timeout: DEFAULT_HTTP_TIMEOUT,
             retry_config: RetryConfig::default(),
             pool_config: PoolConfig::default(),
             api_key: None,
@@ -542,7 +706,7 @@ impl AptosConfig {
             fullnode_url: url,
             indexer_url: None,
             faucet_url: None,
-            timeout: Duration::from_secs(30),
+            timeout: DEFAULT_HTTP_TIMEOUT,
             retry_config: RetryConfig::default(),
             pool_config: PoolConfig::default(),
             api_key: None,
@@ -615,6 +779,11 @@ impl AptosConfig {
     ///
     /// This is useful when using Aptos Build or other services that
     /// provide higher rate limits with API keys.
+    ///
+    /// The key is sent as `Authorization: Bearer <key>` to the configured
+    /// fullnode and indexer URLs. It is not sent to the faucet, which uses a
+    /// different kind of credential. Creating a client fails with
+    /// [`AptosError::Config`] if the key is not a valid HTTP header value.
     #[must_use]
     pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
         self.api_key = Some(api_key.into());
@@ -760,6 +929,41 @@ mod tests {
         assert_eq!(config.timeout, Duration::from_mins(1));
         assert_eq!(config.retry_config.max_retries, 5);
         assert_eq!(config.api_key, Some("test-key".to_string()));
+    }
+
+    #[test]
+    fn test_debug_redacts_api_key() {
+        let config = AptosConfig::testnet().with_api_key("super-secret");
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("super-secret"), "{debug}");
+        assert!(debug.contains("REDACTED"));
+
+        let client = crate::api::FullnodeClient::new(config).unwrap();
+        assert!(!format!("{client:?}").contains("super-secret"));
+    }
+
+    #[test]
+    fn test_invalid_api_key_is_a_config_error() {
+        let config = AptosConfig::testnet().with_api_key("bad\nkey");
+        let err = crate::api::FullnodeClient::new(config).unwrap_err();
+        assert!(matches!(err, AptosError::Config(_)));
+        assert!(!err.to_string().contains("bad"));
+    }
+
+    #[tokio::test]
+    async fn test_small_responses_do_not_reserve_a_large_buffer() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(vec![7u8; 9]))
+            .mount(&server)
+            .await;
+        let client = build_http_client(DEFAULT_HTTP_TIMEOUT, &PoolConfig::default(), None).unwrap();
+        let response = client.get(server.uri()).send().await.unwrap();
+        let body = read_response_bounded(response, 10 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(body, [7u8; 9]);
+        assert!(body.capacity() < 1024, "capacity {}", body.capacity());
     }
 
     #[test]

@@ -103,28 +103,16 @@ impl IndexerClient {
     /// Returns an error if the indexer URL is not configured in the config, or if the HTTP client
     /// fails to build (e.g., invalid TLS configuration).
     pub fn new(config: &AptosConfig) -> AptosResult<Self> {
-        #[cfg(not(target_arch = "wasm32"))]
-        crate::rustls_provider::install_default();
-
         let indexer_url = config
             .indexer_url()
             .cloned()
             .ok_or_else(|| AptosError::Config("indexer URL not configured".into()))?;
 
-        let pool = config.pool_config();
-
-        // SECURITY: TLS certificate validation is enabled by default via reqwest.
-        let mut builder = Client::builder()
-            .timeout(config.timeout)
-            .pool_max_idle_per_host(pool.max_idle_per_host.unwrap_or(usize::MAX))
-            .pool_idle_timeout(pool.idle_timeout)
-            .tcp_nodelay(pool.tcp_nodelay);
-
-        if let Some(keepalive) = pool.tcp_keepalive {
-            builder = builder.tcp_keepalive(keepalive);
-        }
-
-        let client = builder.build().map_err(AptosError::Http)?;
+        let client = crate::config::build_http_client(
+            config.timeout,
+            config.pool_config(),
+            config.api_key.as_deref(),
+        )?;
 
         let retry_config = Arc::new(config.retry_config().clone());
 
@@ -137,14 +125,22 @@ impl IndexerClient {
 
     /// Creates an indexer client with a custom URL.
     ///
+    /// Uses the default request timeout (30 seconds) and sends no API key. To
+    /// choose either, use [`new`](Self::new) with
+    /// [`AptosConfig::with_indexer_url`].
+    ///
     /// # Errors
     ///
-    /// Returns an error if the URL cannot be parsed.
+    /// Returns an error if the URL cannot be parsed or the HTTP client fails to build.
     pub fn with_url(url: &str) -> AptosResult<Self> {
         let indexer_url = Url::parse(url)?;
         // SECURITY: Validate URL scheme to prevent SSRF via dangerous protocols
         crate::config::validate_url_scheme(&indexer_url)?;
-        let client = Client::new();
+        let client = crate::config::build_http_client(
+            crate::config::DEFAULT_HTTP_TIMEOUT,
+            &crate::config::PoolConfig::default(),
+            None,
+        )?;
         Ok(Self {
             indexer_url,
             client,
@@ -216,9 +212,7 @@ impl IndexerClient {
                             AptosError::Internal("no data in GraphQL response".into())
                         })
                     } else {
-                        let status = response.status();
-                        let body = response.text().await.unwrap_or_default();
-                        Err(AptosError::api(status.as_u16(), body))
+                        Err(super::plain_error_from_response(response).await)
                     }
                 }
             })
@@ -256,7 +250,7 @@ impl IndexerClient {
         ";
 
         let variables = serde_json::json!({
-            "address": address.to_string()
+            "address": address.to_long_string()
         });
 
         let response: Response = self.query(query, Some(variables)).await?;
@@ -297,7 +291,7 @@ impl IndexerClient {
         ";
 
         let variables = serde_json::json!({
-            "address": address.to_string()
+            "address": address.to_long_string()
         });
 
         let response: Response = self.query(query, Some(variables)).await?;
@@ -337,7 +331,7 @@ impl IndexerClient {
         ";
 
         let variables = serde_json::json!({
-            "address": address.to_string(),
+            "address": address.to_long_string(),
             "limit": limit.unwrap_or(25)
         });
 
@@ -346,12 +340,41 @@ impl IndexerClient {
     }
 }
 
+/// Deserializes a numeric column, which the indexer returns as a JSON number or,
+/// depending on how it is configured, as a string.
+///
+/// Numbers keep all their digits, including those above `u64::MAX`, because this
+/// crate enables `serde_json`'s `arbitrary_precision`.
+fn optional_string_or_number<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(s) => Ok(Some(s)),
+        serde_json::Value::Number(n) => Ok(Some(n.to_string())),
+        other => Err(serde::de::Error::custom(format!(
+            "expected a string or a number, got {other}"
+        ))),
+    }
+}
+
+/// Like [`optional_string_or_number`], for columns that cannot be null.
+fn string_or_number<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    optional_string_or_number(deserializer)?
+        .ok_or_else(|| serde::de::Error::custom("expected a string or a number, got null"))
+}
+
 /// Fungible asset balance from the indexer.
 #[derive(Debug, Clone, Deserialize)]
 pub struct FungibleAssetBalance {
     /// The asset type.
     pub asset_type: String,
     /// The balance amount.
+    #[serde(deserialize_with = "string_or_number")]
     pub amount: String,
     /// Asset metadata.
     pub metadata: Option<FungibleAssetMetadata>,
@@ -374,6 +397,7 @@ pub struct TokenBalance {
     /// The token data ID.
     pub token_data_id: String,
     /// Amount owned.
+    #[serde(deserialize_with = "string_or_number")]
     pub amount: String,
     /// Token data.
     pub current_token_data: Option<TokenData>,
@@ -403,6 +427,7 @@ pub struct CollectionData {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Transaction {
     /// Transaction version.
+    #[serde(deserialize_with = "string_or_number")]
     pub transaction_version: String,
     /// Coin activities in this transaction.
     pub coin_activities: Vec<CoinActivity>,
@@ -414,6 +439,7 @@ pub struct CoinActivity {
     /// Activity type.
     pub activity_type: String,
     /// Amount.
+    #[serde(default, deserialize_with = "optional_string_or_number")]
     pub amount: Option<String>,
     /// Coin type.
     pub coin_type: String,
@@ -455,6 +481,7 @@ pub struct Page<T> {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Event {
     /// Event sequence number.
+    #[serde(deserialize_with = "string_or_number")]
     pub sequence_number: String,
     /// Event type.
     #[serde(rename = "type")]
@@ -462,10 +489,12 @@ pub struct Event {
     /// Event data.
     pub data: serde_json::Value,
     /// Transaction version that emitted this event.
+    #[serde(default, deserialize_with = "optional_string_or_number")]
     pub transaction_version: Option<String>,
     /// Account address associated with the event.
     pub account_address: Option<String>,
     /// Creation number.
+    #[serde(default, deserialize_with = "optional_string_or_number")]
     pub creation_number: Option<String>,
 }
 
@@ -479,8 +508,10 @@ pub struct Collection {
     /// Creator address.
     pub creator_address: String,
     /// Current supply.
+    #[serde(deserialize_with = "string_or_number")]
     pub current_supply: String,
     /// Maximum supply (0 = unlimited).
+    #[serde(default, deserialize_with = "optional_string_or_number")]
     pub max_supply: Option<String>,
     /// Collection URI.
     pub uri: String,
@@ -494,6 +525,7 @@ pub struct CoinBalance {
     /// Coin type.
     pub coin_type: String,
     /// Balance amount.
+    #[serde(deserialize_with = "string_or_number")]
     pub amount: String,
 }
 
@@ -571,7 +603,7 @@ impl IndexerClient {
         ";
 
         let variables = serde_json::json!({
-            "address": address.to_string(),
+            "address": address.to_long_string(),
             "limit": pagination.limit,
             "offset": pagination.offset
         });
@@ -650,7 +682,7 @@ impl IndexerClient {
         ";
 
         let variables = serde_json::json!({
-            "address": address.to_string(),
+            "address": address.to_long_string(),
             "limit": pagination.limit,
             "offset": pagination.offset
         });
@@ -745,7 +777,7 @@ impl IndexerClient {
         ";
 
         let variables = serde_json::json!({
-            "address": address.to_string(),
+            "address": address.to_long_string(),
             "limit": limit.unwrap_or(25)
         });
 
@@ -786,7 +818,7 @@ impl IndexerClient {
         ";
 
         let variables = serde_json::json!({
-            "address": collection_address.to_string()
+            "address": collection_address.to_long_string()
         });
 
         let response: Response = self.query(query, Some(variables)).await?;
@@ -848,7 +880,7 @@ impl IndexerClient {
         ";
 
         let variables = serde_json::json!({
-            "address": collection_address.to_string(),
+            "address": collection_address.to_long_string(),
             "limit": pagination.limit,
             "offset": pagination.offset
         });
@@ -889,7 +921,7 @@ impl IndexerClient {
         ";
 
         let variables = serde_json::json!({
-            "address": address.to_string()
+            "address": address.to_long_string()
         });
 
         let response: Response = self.query(query, Some(variables)).await?;
@@ -926,7 +958,7 @@ impl IndexerClient {
         ";
 
         let variables = serde_json::json!({
-            "address": address.to_string(),
+            "address": address.to_long_string(),
             "limit": limit.unwrap_or(25)
         });
 
@@ -961,6 +993,10 @@ impl IndexerClient {
 
     /// Gets the current indexer version (last processed transaction).
     ///
+    /// This is the version of the processor that is furthest ahead. Other
+    /// processors, and the tables they fill, may be behind it. Use
+    /// [`check_processor_lag`](Self::check_processor_lag) for a specific one.
+    ///
     /// # Errors
     ///
     /// Returns an error if the processor status cannot be fetched, or if no processor status
@@ -976,6 +1012,11 @@ impl IndexerClient {
 
     /// Checks if the indexer is healthy by comparing with a reference version.
     ///
+    /// Only the processor that is furthest ahead is considered, so a stalled
+    /// processor goes unnoticed. Use
+    /// [`check_processor_lag`](Self::check_processor_lag) to check the processor
+    /// behind the data you are about to read.
+    ///
     /// # Errors
     ///
     /// Returns an error if the indexer version cannot be fetched (see [`get_indexer_version`](Self::get_indexer_version) for details).
@@ -986,6 +1027,28 @@ impl IndexerClient {
     ) -> AptosResult<bool> {
         let indexer_version = self.get_indexer_version().await?;
         Ok(reference_version.saturating_sub(indexer_version) <= max_lag)
+    }
+
+    /// Checks if one processor (e.g. `fungible_asset_processor`) is at most
+    /// `max_lag` versions behind a reference version.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the processor status cannot be fetched, or
+    /// [`AptosError::NotFound`] if the indexer does not run that processor.
+    pub async fn check_processor_lag(
+        &self,
+        processor: &str,
+        reference_version: u64,
+        max_lag: u64,
+    ) -> AptosResult<bool> {
+        let status = self
+            .get_processor_status()
+            .await?
+            .into_iter()
+            .find(|s| s.processor == processor)
+            .ok_or_else(|| AptosError::NotFound(format!("indexer processor {processor}")))?;
+        Ok(reference_version.saturating_sub(status.last_success_version) <= max_lag)
     }
 }
 
@@ -1044,6 +1107,214 @@ mod tests {
         assert_eq!(metadata.name, "Aptos Coin");
         assert_eq!(metadata.symbol, "APT");
         assert_eq!(metadata.decimals, 8);
+    }
+
+    /// Matches requests whose `$address` variable is exactly `address`.
+    fn address_variable(address: &str) -> impl wiremock::Match + use<> {
+        wiremock::matchers::body_partial_json(serde_json::json!({
+            "variables": { "address": address }
+        }))
+    }
+
+    #[tokio::test]
+    async fn test_numeric_columns_accept_json_numbers() {
+        // Hasura returns `numeric` and `bigint` columns as JSON numbers. Balances
+        // can exceed u64 and must keep every digit.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{"data": {
+                    "current_fungible_asset_balances": [
+                        {"asset_type": "0xa", "amount": 1000, "metadata": null},
+                        {"asset_type": "0xb", "amount": 340282366920938463463374607431768211455, "metadata": null}
+                    ],
+                    "current_collections_v2": [{
+                        "collection_id": "0xc", "collection_name": "n", "creator_address": "0x1",
+                        "current_supply": 10, "max_supply": 100, "uri": "", "description": ""
+                    }],
+                    "account_transactions": [{
+                        "transaction_version": 12345,
+                        "coin_activities": [
+                            {"activity_type": "t", "amount": 5, "coin_type": "c"},
+                            {"activity_type": "t", "amount": null, "coin_type": "c"}
+                        ]
+                    }],
+                    "events": [{
+                        "sequence_number": 1, "type": "t", "data": {},
+                        "transaction_version": 2, "account_address": "0x1", "creation_number": 3
+                    }]
+                }}"#,
+                "application/json",
+            ))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server);
+
+        let balances = client
+            .get_fungible_asset_balances(AccountAddress::ONE)
+            .await
+            .unwrap();
+        assert_eq!(balances[0].amount, "1000");
+        assert_eq!(
+            balances[1].amount,
+            "340282366920938463463374607431768211455"
+        );
+
+        let collection = client.get_collection(AccountAddress::ONE).await.unwrap();
+        assert_eq!(collection.current_supply, "10");
+        assert_eq!(collection.max_supply.as_deref(), Some("100"));
+
+        let txns = client
+            .get_account_transactions(AccountAddress::ONE, None)
+            .await
+            .unwrap();
+        assert_eq!(txns[0].transaction_version, "12345");
+        assert_eq!(txns[0].coin_activities[0].amount.as_deref(), Some("5"));
+        assert_eq!(txns[0].coin_activities[1].amount, None);
+
+        let events = client.get_events_by_type("t", None).await.unwrap();
+        assert_eq!(events[0].sequence_number, "1");
+        assert_eq!(events[0].transaction_version.as_deref(), Some("2"));
+        assert_eq!(events[0].creation_number.as_deref(), Some("3"));
+    }
+
+    #[tokio::test]
+    async fn test_addresses_are_sent_in_long_form() {
+        // The indexer stores full-length addresses, so the AIP-40 short form of a
+        // special address such as 0xa matches nothing.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(address_variable(
+                "0x000000000000000000000000000000000000000000000000000000000000000a",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "current_coin_balances": [] }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        mock_client(&server)
+            .get_coin_balances(AccountAddress::from_hex("0xa").unwrap())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_error_body_is_bounded() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("x".repeat(1024 * 1024)))
+            .mount(&server)
+            .await;
+
+        let err = mock_client(&server)
+            .get_processor_status()
+            .await
+            .unwrap_err();
+        match err {
+            AptosError::Api {
+                status_code,
+                message,
+                ..
+            } => {
+                assert_eq!(status_code, 400);
+                assert!(message.starts_with("xxx"));
+                assert!(message.len() <= crate::config::MAX_ERROR_MESSAGE_SIZE);
+            }
+            other => panic!("expected Api error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rate_limit_keeps_retry_after() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "7"))
+            .mount(&server)
+            .await;
+
+        let config = AptosConfig::custom(&server.uri())
+            .unwrap()
+            .with_indexer_url(&server.uri())
+            .unwrap()
+            .without_retry();
+        let err = IndexerClient::new(&config)
+            .unwrap()
+            .get_processor_status()
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AptosError::RateLimited {
+                retry_after_secs: Some(7)
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_api_key_is_sent() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer test-key",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "processor_status": [] }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config = AptosConfig::custom(&server.uri())
+            .unwrap()
+            .with_indexer_url(&server.uri())
+            .unwrap()
+            .with_api_key("test-key")
+            .without_retry();
+        IndexerClient::new(&config)
+            .unwrap()
+            .get_processor_status()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_check_processor_lag_sees_a_stalled_processor() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "processor_status": [
+                    {"processor": "events_processor", "last_success_version": 1000, "last_updated": null},
+                    {"processor": "token_v2_processor", "last_success_version": 10, "last_updated": null}
+                ]}
+            })))
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server);
+        // The furthest processor hides the stalled one.
+        assert!(client.check_indexer_lag(1000, 50).await.unwrap());
+        assert!(
+            client
+                .check_processor_lag("events_processor", 1000, 50)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !client
+                .check_processor_lag("token_v2_processor", 1000, 50)
+                .await
+                .unwrap()
+        );
+        assert!(
+            client
+                .check_processor_lag("no_such_processor", 1000, 50)
+                .await
+                .unwrap_err()
+                .is_not_found()
+        );
     }
 
     #[tokio::test]

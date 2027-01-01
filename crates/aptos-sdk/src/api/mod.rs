@@ -30,3 +30,21 @@ pub use indexer::{
     FungibleAssetMetadata, IndexerClient, Page, PaginationParams, ProcessorStatus, TokenBalance,
     TokenData, Transaction,
 };
+
+/// Turns a non-success response from a service whose error bodies have no fixed
+/// format (faucet, indexer) into an error carrying the body as its message.
+#[cfg(any(feature = "faucet", feature = "indexer"))]
+async fn plain_error_from_response(response: reqwest::Response) -> crate::error::AptosError {
+    use crate::error::AptosError;
+
+    let status_code = response.status().as_u16();
+    if status_code == 429 {
+        return AptosError::RateLimited {
+            retry_after_secs: crate::config::retry_after_secs(&response),
+        };
+    }
+    // SECURITY: both the read and the resulting message are bounded, so that a
+    // misbehaving server cannot exhaust memory through an error response.
+    let body = crate::config::read_error_body(response).await;
+    AptosError::api(status_code, crate::config::truncate_error_message(body))
+}

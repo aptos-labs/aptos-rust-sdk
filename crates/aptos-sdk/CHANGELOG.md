@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [unreleased]
 
+### Added
+- `IndexerClient::check_processor_lag`, which checks one indexer processor.
+  `check_indexer_lag` and `get_indexer_version` only look at the processor that
+  is furthest ahead, so they cannot see a stalled one; this is now documented.
+
+### Changed
+- `FaucetClient::fund` no longer retries after a 5xx response or a timeout. The
+  faucet may already have minted, so a retry could fund the account twice. It
+  still retries when rate limited or when the connection was never established.
+- The indexer and faucet clients report a 429 as `AptosError::RateLimited`
+  instead of `AptosError::Api { status_code: 429, .. }`, and now wait for the
+  delay given in `Retry-After` before retrying.
+- `RetryConfigBuilder::add_retryable_status_code` adds to the default codes
+  instead of replacing them. Adding one code used to turn off retries for 429,
+  503 and the rest. Use `retryable_status_codes` to replace the set.
+
+### Fixed
+- `AptosConfig::with_api_key` had no effect: requests were sent without the key
+  and counted against the anonymous rate limit. It is now sent as
+  `Authorization: Bearer <key>` to the fullnode and the indexer.
+- `IndexerClient::with_url` and `FaucetClient::with_url` panicked with "No
+  rustls crypto provider is configured" when called before any other client was
+  created, and set no request timeout. They now use the default of 30 seconds.
+- `IndexerClient` methods failed with "invalid type: integer, expected a string"
+  when the indexer returned amounts, supplies or versions as JSON numbers.
+- `IndexerClient` methods found nothing for special addresses such as `0x1` or
+  `0xa`, because they were sent in short form.
+- Small responses no longer allocate a 1 MiB buffer.
+
+### Security
+- Error responses from the indexer are read with a size limit. They were missed
+  when F-17 in `SECURITY_AUDIT.md` was fixed.
+- `Debug` output of `AptosConfig`, and of the clients holding one, no longer
+  includes the API key.
+
 ## [0.10.0] - 2026-12-29
 
 ### Added

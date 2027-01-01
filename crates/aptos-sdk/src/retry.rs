@@ -226,9 +226,14 @@ impl RetryConfigBuilder {
     }
 
     /// Adds a status code to the set of retryable codes.
+    ///
+    /// The code is added to the defaults (see [`RetryConfig::default`]) unless
+    /// the set was replaced with [`retryable_status_codes`](Self::retryable_status_codes).
     #[must_use]
     pub fn add_retryable_status_code(mut self, code: u16) -> Self {
-        let mut codes = self.retryable_status_codes.unwrap_or_default();
+        let mut codes = self
+            .retryable_status_codes
+            .unwrap_or_else(|| RetryConfig::default().retryable_status_codes);
         codes.insert(code);
         self.retryable_status_codes = Some(codes);
         self
@@ -797,6 +802,19 @@ mod tests {
             .build();
 
         assert!(config.is_retryable_status(599));
+        // Adding a code keeps the defaults.
+        for code in RetryConfig::default().retryable_status_codes {
+            assert!(config.is_retryable_status(code), "{code}");
+        }
+
+        // An explicit set is extended, not merged with the defaults.
+        let config = RetryConfig::builder()
+            .retryable_status_codes([418])
+            .add_retryable_status_code(599)
+            .build();
+        assert!(config.is_retryable_status(418));
+        assert!(config.is_retryable_status(599));
+        assert!(!config.is_retryable_status(503));
     }
 
     #[test]
@@ -809,7 +827,10 @@ mod tests {
         // HashSet automatically handles duplicates - 500 should be present
         assert!(config.is_retryable_status(500));
         // With HashSet, count will always be 1 for a present element
-        assert_eq!(config.retryable_status_codes.len(), 1);
+        assert_eq!(
+            config.retryable_status_codes,
+            RetryConfig::default().retryable_status_codes
+        );
     }
 
     #[test]
