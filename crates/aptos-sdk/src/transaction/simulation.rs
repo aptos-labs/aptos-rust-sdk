@@ -363,20 +363,35 @@ pub struct VmError {
     pub location: Option<String>,
 }
 
+/// Whether a VM status reports a Move abort.
+fn is_abort(status: &str) -> bool {
+    let status = status.to_uppercase();
+    status.contains("MOVE ABORT") || status.contains("ABORTED")
+}
+
+/// Extracts the abort code from an abort status, which is either
+/// `Move abort in 0x1::coin: EINSUFFICIENT_BALANCE(0x10006): Not enough coins` or,
+/// if the module has no error map entry for the code,
+/// `Move abort in 0x1::coin: 0x10006`.
+fn parse_abort_code(status: &str) -> Option<u64> {
+    let (_, reason) = status.split_once(": ")?;
+    // Drop the description, which can contain anything.
+    let reason = reason.split(": ").next()?.trim();
+    let code = match reason.split_once('(') {
+        Some((_, code)) => code.split(')').next()?,
+        None => reason,
+    };
+    match code.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None => code.parse().ok(),
+    }
+}
+
 impl VmError {
     fn from_status(status: &str) -> Self {
         let category = VmErrorCategory::from_status(status);
 
-        // Try to extract abort code
-        let abort_code = if status.contains("ABORTED") {
-            // Parse abort code from status like "Move abort in 0x1::coin: EINSUFFICIENT_BALANCE(0x10001)"
-            status
-                .split('(')
-                .nth(1)
-                .and_then(|s| s.trim_end_matches(')').parse().ok())
-        } else {
-            None
-        };
+        let abort_code = is_abort(status).then(|| parse_abort_code(status)).flatten();
 
         // Try to extract location
         let location = if status.contains("::") {
@@ -396,11 +411,12 @@ impl VmError {
         }
     }
 
-    /// Returns true if this is an insufficient balance error.
+    /// Returns true if the account cannot pay for the transaction or for a transfer
+    /// of a coin or fungible asset.
+    ///
+    /// Aborts of other modules, such as `EINSUFFICIENT_LIQUIDITY`, do not count.
     pub fn is_insufficient_balance(&self) -> bool {
         matches!(self.category, VmErrorCategory::InsufficientBalance)
-            || self.status.contains("INSUFFICIENT")
-            || self.status.contains("NOT_ENOUGH")
     }
 
     /// Returns true if this is a sequence number error.
@@ -413,9 +429,9 @@ impl VmError {
         matches!(self.category, VmErrorCategory::OutOfGas)
     }
 
-    /// Returns a user-friendly error message.
+    /// Returns a user-friendly error message, followed by the VM status.
     pub fn user_message(&self) -> String {
-        match self.category {
+        let summary = match self.category {
             VmErrorCategory::InsufficientBalance => {
                 "Insufficient balance to complete this transaction".to_string()
             }
@@ -444,8 +460,9 @@ impl VmError {
             VmErrorCategory::TypeMismatch => {
                 "Type argument mismatch in function call".to_string()
             }
-            VmErrorCategory::Unknown => self.status.clone(),
-        }
+            VmErrorCategory::Unknown => return self.status.clone(),
+        };
+        format!("{summary}: {}", self.status)
     }
 }
 
@@ -476,7 +493,15 @@ impl VmErrorCategory {
     fn from_status(status: &str) -> Self {
         let status_upper = status.to_uppercase();
 
-        if status_upper.contains("INSUFFICIENT") || status_upper.contains("NOT_ENOUGH") {
+        if is_abort(status) {
+            // What an abort means is up to the module. Only the framework is known to
+            // use this name for the balance of an account.
+            if status.contains(" 0x1::") && status.contains("EINSUFFICIENT_BALANCE") {
+                Self::InsufficientBalance
+            } else {
+                Self::MoveAbort
+            }
+        } else if status_upper.contains("INSUFFICIENT_BALANCE") {
             Self::InsufficientBalance
         } else if status_upper.contains("SEQUENCE_NUMBER")
             || status_upper.contains("SEQUENCE NUMBER")
@@ -1195,5 +1220,50 @@ mod tests {
     fn test_simulation_options_new() {
         let opts = SimulationOptions::new();
         assert!(!opts.estimate_gas_only);
+    }
+
+    #[test]
+    fn test_abort_code_is_parsed() {
+        for (status, code) in [
+            (
+                "Move abort in 0xabc::amm: EINSUFFICIENT_LIQUIDITY(0x10003): Pool (b) is empty: 7",
+                Some(0x10003),
+            ),
+            ("Move abort in 0xabc::amm: 0x2a", Some(42)),
+            ("Move abort in 0xabc::amm: 42", Some(42)),
+            ("Move abort in 0xabc::amm", None),
+            ("Execution failed in 0xabc::amm::swap: 0x2a", None),
+        ] {
+            assert_eq!(VmError::from_status(status).abort_code, code, "{status}");
+        }
+    }
+
+    #[test]
+    fn test_only_balance_errors_are_insufficient_balance() {
+        for status in [
+            "INSUFFICIENT_BALANCE_FOR_TRANSACTION_FEE",
+            "Move abort in 0x1::coin: EINSUFFICIENT_BALANCE(0x10006): Not enough coins",
+            "Move abort in 0x1::fungible_asset: EINSUFFICIENT_BALANCE(0x10004): ",
+        ] {
+            assert!(
+                VmError::from_status(status).is_insufficient_balance(),
+                "{status}"
+            );
+        }
+        for status in [
+            "Move abort in 0xabc::amm: EINSUFFICIENT_LIQUIDITY(0x10003): The pool is empty",
+            "Move abort in 0xabc::amm: EINSUFFICIENT_OUTPUT_AMOUNT(0x10004)",
+            "Move abort in 0xabc::game: ENOT_ENOUGH_PLAYERS(0x1)",
+            "Move abort in 0x1::voting: EINSUFFICIENT_VOTES(0x10002)",
+            "INSUFFICIENT_SIGNATURES",
+        ] {
+            let error = VmError::from_status(status);
+            assert!(!error.is_insufficient_balance(), "{status}");
+            assert!(error.user_message().contains(status), "{status}");
+        }
+        assert_eq!(
+            VmErrorCategory::from_status("Move abort in 0xabc::bridge: ESEQUENCE_NUMBER(0x1)"),
+            VmErrorCategory::MoveAbort
+        );
     }
 }

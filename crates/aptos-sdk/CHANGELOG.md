@@ -86,6 +86,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   always failed for transactions signed by a `WebAuthnAccount`.
 - `MultiKeySignature::from_bytes` decodes `WebAuthn` signatures, and simulating
   a transaction from a secp256r1 signer sends a decodable placeholder.
+- Failed simulations report the VM status. `estimate_gas`, `simulate_and_submit`
+  and `simulate_submit_and_wait` replaced it with a generic sentence, and every
+  status containing `INSUFFICIENT` or `NOT_ENOUGH`, such as an AMM's
+  `EINSUFFICIENT_LIQUIDITY`, was reported as an insufficient balance.
+- `VmError::abort_code` is filled in. It was always `None` for real aborts.
 
 ### Security
 - Error responses from the indexer are read with a size limit. They were missed

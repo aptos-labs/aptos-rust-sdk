@@ -3065,7 +3065,7 @@ mod tests {
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(serde_json::json!([{
                     "success": false,
-                    "vm_status": "Move abort in 0x1::coin",
+                    "vm_status": "Move abort in 0xabc::amm: EINSUFFICIENT_LIQUIDITY(0x10003): The pool is empty",
                     "gas_used": "10",
                     "max_gas_amount": "200000",
                     "gas_unit_price": "100",
@@ -3084,7 +3084,14 @@ mod tests {
             .into();
 
         let err = aptos.estimate_gas(&account, payload).await.unwrap_err();
-        assert!(matches!(err, AptosError::SimulationFailed(_)));
+        let AptosError::SimulationFailed(message) = err else {
+            panic!("unexpected error: {err}");
+        };
+        assert!(
+            message.contains("0xabc::amm: EINSUFFICIENT_LIQUIDITY(0x10003)"),
+            "{message}"
+        );
+        assert!(!message.contains("balance"), "{message}");
     }
 
     #[cfg(feature = "ed25519")]
